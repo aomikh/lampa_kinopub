@@ -11,7 +11,8 @@ function runtime(options = {}) {
   const mediaRequests = [];
   class FakeXMLHttpRequest {
     open(method, url) { this.method = method; this.url = url; }
-    send() { mediaRequests.push(this); }
+    setRequestHeader(k,v) { (this.headers ||= {})[k] = v; }
+    send(body) { this.body = body; mediaRequests.push(this); }
     abort() { this.aborted = true; }
   }
   let timerId = 0;
@@ -75,7 +76,7 @@ function runtime(options = {}) {
     Activity: {active: () => ({})}, Favorite: {add() {}}, Helper: {show() {}}, Select: {show: menu => menus.push(menu)},
     Modal: {open: modal => modals.push(modal), close() {}}
   };
-  const sandbox = {URL, Image: FakeImage, XMLHttpRequest: FakeXMLHttpRequest, console: Object.fromEntries(['log','warn','error'].map(k => [k,(...args) => logs.push(args)])),
+  const sandbox = {URL, Image: FakeImage, XMLHttpRequest: FakeXMLHttpRequest, console: options.console || Object.fromEntries(['log','warn','error'].map(k => [k,(...args) => logs.push(args)])),
     navigator: {userAgent: options.userAgent || 'test', platform: options.navigatorPlatform || '', maxTouchPoints: options.maxTouchPoints || 0}, $, Lampa, document: {},
     setTimeout: setTimer, clearTimeout: id => timers.delete(id), setInterval: setTimer, clearInterval: id => timers.delete(id),
     window: {Lampa,innerWidth:1920, fetch:options.fetch, AbortController:globalThis.AbortController,
@@ -85,7 +86,7 @@ function runtime(options = {}) {
   const exports = ['KP','notifyDeviceIdentity','openAuthModal','closeAuthModal','parseFiles','pickStream','preferredFormat','proxyUrlFor','detectActualPlayer','numberValue',
     'kpapi','component','redactDiagnostic','resourceInfo','thumbnailUrl','tmdbStillUrl','episodeImages',
     'tmdbSeriesId','sameSeries','findEpisode','loadImageCandidates',
-    'mountKinoPubCard','kinoPubCardButton','addSettings'];
+    'mountKinoPubCard','kinoPubCardButton','addSettings','startPlugin','checkProxyAvailability','setupRegion'];
   code = code.replace('  startPlugin();', 'window.testAPI = {' + exports.join(',') + ',setProxy: function(v){kpProxyAvailable=v;},setFormat: function(v){formatOverride=v;},getPendingVoice: function(){return pendingVoice;}};');
   vm.runInNewContext(code,sandbox,{filename:'kp.js'});
   return {api: sandbox.window.testAPI, storage, requests, mediaRequests, launches, internal, playlists, notices, logs, timers, Lampa, imageRequests, rows, scrolled, menus, modals,

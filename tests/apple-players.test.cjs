@@ -102,5 +102,6 @@ test('one-off web playback with a saved native player keeps web quality and reco
   assert.equal(typeof rt.internal[0].callback, 'function');
   assert.equal(Object.keys(rt.internal[0].quality).length, 2);
   assert.notEqual(rt.api.getPendingVoice(), null);
-  assert.equal(rt.mediaRequests.length, 1); assert.equal(rt.launches.length, 0);
+  assert.equal(rt.mediaRequests.length, 0, 'No diagnostic download on web playback');
+  assert.equal(rt.launches.length, 0);
 });

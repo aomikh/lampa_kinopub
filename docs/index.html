@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>KinoPub 1.0.73-mx.24 для Lampa MX</title>
+<title>KinoPub 1.0.73-mx.25 для Lampa MX</title>
 <style>
   :root { color-scheme: dark; }
   body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -24,10 +24,11 @@
 </head>
 <body>
 
-<h1>KinoPub 1.0.73-mx.24 для Lampa MX</h1>
+<h1>KinoPub 1.0.73-mx.25 для Lampa MX</h1>
 <p>Кнопка «Смотреть» сразу открывает KinoPub без выбора источника, включая повторный вход в карточку. Название и постоянный адрес плагина сохранены.</p>
 <p>Сохранены вход KinoPub, изображения серий, субтитры и источники Online, Universal и Pro. В режиме «Авто» эти три плеера получают полный HLS4-источник. Реальное переключение аудио на Apple TV пока не подтверждено.</p>
-<p><a href="https://github.com/aomikh/lampa_kinopub/blob/main/audit/direct-watch-mx24.md">Изменения и проверки</a></p>
+<p>В mx.25 исправлены вход по коду и выбор озвучки при переходе между сериями. Плагин больше не перехватывает консоль Lampa, не отправляет логин и историю озвучек отдельному сервису и не загружает видео повторно ради диагностики.</p>
+<p><a href="https://github.com/aomikh/lampa_kinopub/blob/main/INSTALL_LAMPA_MX.md">Изменения и проверки</a></p>
 <p>
   Плагин-источник видео <strong>kinopub</strong> для приложения
   <a href="https://github.com/yumata/lampa" target="_blank" rel="noopener">Lampa</a>.
@@ -49,12 +50,12 @@
   <li>На карточке фильма нажмите <strong>Смотреть</strong>. KinoPub открывается сразу внутри Lampa. Затем запустите материал через выбранный в Lampa плеер.</li>
 </ol>
 
-<p><a href="https://github.com/aomikh/lampa_kinopub/blob/main/INSTALL_LAMPA_MX.md">Подробная установка, проверка и откат</a>. Существующая авторизация сохраняется; повторный вход нужен только если аккаунт ещё не подключён.</p>
+<p><a href="https://github.com/aomikh/lampa_kinopub/blob/main/INSTALL_LAMPA_MX.md">Подробная установка, проверка и откат</a>. Существующая авторизация сохраняется. Повторный вход нужен только если аккаунт ещё не подключён.</p>
 
 <h2>Авторизация</h2>
 <ol>
   <li>Откройте карточку фильма или сериала и нажмите <strong>Смотреть</strong>. Источник KinoPub открывается автоматически.</li>
-  <li>На экране появится 5-значный код. Откройте на телефоне или ПК
+  <li>На экране появится код. Откройте на телефоне или ПК
       <a href="https://kino.pub/device" target="_blank" rel="noopener">kino.pub/device</a>
       и введите этот код.</li>
   <li>После подтверждения плагин получит токен и автоматически продолжит работу.</li>
@@ -66,21 +67,22 @@
   <li><strong>URL лог-сервера</strong> — для отладки. Если пусто — логи только в browser console.</li>
   <li><strong>Макс. качество</strong> — общий предел разрешения для выбранного плеера.</li>
   <li><strong>Формат потока</strong>: Авто, HLS, HLS2, HLS4. HLS2/HLS4 являются полями KinoPub.</li>
-  <li><strong>CORS-прокси</strong> — необязательно. Заполняйте только если упёрлись в CORS.</li>
+  <li><strong>CORS-прокси</strong> — необязательно. Оставьте поле пустым или укажите доверенный HTTPS-сервер. Прокси получает токены KinoPub.</li>
   <li><strong>Авторизоваться / Выйти</strong> — управление сессией kinopub.</li>
 </ul>
+
+<p>В режиме «Авто» и HLS4 на Samsung Tizen сервис <code>kinopub.fastcdn.pics</code> может получать подписанную ссылку на мастер-плейлист для выбора озвучки. Выберите HLS2 для прямого подключения без этого сервиса.</p>
 
 <h2>Удалённые логи</h2>
 <p>
   Из-за того что встроенная консоль Lampa на ТВ неудобна для отладки, плагин умеет
   слать логи на свой простой Node.js-сервер.
 </p>
-<pre><code>git clone https://github.com/mainsync-afk/lampa_kinopub
+<pre><code>git clone https://github.com/aomikh/lampa_kinopub
 cd lampa_kinopub/log-server
 node server.js</code></pre>
 <p>
-  В настройках плагина указать <code>http://&lt;ip-вашего-пк&gt;:8088</code> — и логи
-  плагина начнут падать в stdout сервера и в файл <code>logs/YYYY-MM-DD.log</code>.
+  Укажите доверенный HTTPS-сервер или локальный адрес компьютера, например <code>http://192.168.1.10:8088</code>. Для отключения отправки очистите поле.
 </p>
 
 <h2>Сборка</h2>

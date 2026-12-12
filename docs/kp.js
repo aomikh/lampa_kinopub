@@ -26,7 +26,7 @@
    *  CONSTANTS                                                   *
    * ============================================================ */
 
-  var PLUGIN_VERSION  = '1.0.73-mx.24';
+  var PLUGIN_VERSION  = '1.0.73-mx.25';
   // Public manifest-proxy URL — set near KP_PROXY_URL declaration below.
   var COMPONENT_NAME  = 'online_kp';
   var BALANSER        = 'kpapi';
@@ -46,7 +46,7 @@
   var KP_BLOB_TEST = false;
 
   // ── HLS4 MANIFEST PROXY (production solution from v1.0.30) ─────────────
-  // Plugin pings KP_PROXY_URL/health on startup. Availability is separate
+  // On Tizen the plugin pings KP_PROXY_URL/health on startup. Availability is separate
   // from policy: only compatible Tizen launches in auto/HLS4 use the proxy.
   // Otherwise falls back to v1.0.28 behaviour (HLS2 stable but voice
   // picker decorative).
@@ -71,14 +71,6 @@
   // false — unreachable, fall back to HLS2-only mode
   var kpProxyAvailable = null;
 
-  // v1.0.66: voice-sync state. kpUserId is the kinopub username (extracted
-  // from /v1/user response); used as namespace key in VPS voice-sync store.
-  // No auth — personal use only. Pull on full/complite, push debounced on
-  // every voice change. Fail-soft: if VPS unreachable, plugin works locally.
-  var kpUserId = null;
-  var kpVoiceSyncDebounce = {};
-  var KP_VOICE_SYNC_DEBOUNCE_MS = 2000;
-
   // OAuth credentials of the public xbmc/Kodi-style client used by
   // virtually every unofficial kinopub client. Documented in many
   // open-source projects (kodi.kino.pub, kinopub.webos, etc).
@@ -97,8 +89,8 @@
   // Never log URL paths: KinoPub can carry the credential in the path as
   // well as the query. This affects diagnostics only, never the media URL.
   function redactDiagnostic(value, key) {
-    if (/token|secret|authorization|cookie|device_code|refresh|^code$/i.test(key || '')) return '[redacted]';
-    if (/^(body|responseText|keep|master|path|stack)$/i.test(key || '')) return '[redacted]';
+    if (/token|secret|authorization|cookie|(?:device|user)[_-]?code|refresh|^code$|username|userid|signature/i.test(key || '')) return '[redacted]';
+    if (/^(body|responseText|keep|master|path|stack|sig|title|orig|query|name|ua|deviceId|originalHost)$/i.test(key || '')) return '[redacted]';
     if (typeof value === 'string') {
       if (/^(url|src|file|failedUrl)$/i.test(key || '')) return resourceInfo(value);
       return value.replace(/(?:https?|infuse|blob|data)(?:%3a|%253a)[^\s"'<>]+/gi, '[redacted-url]')
@@ -110,16 +102,11 @@
     }
     if (Array.isArray(value)) return value.map(function (v) { return redactDiagnostic(v); });
     if (value && typeof value === 'object') {
-      var out = {};
+      var out = Object.create(null);
       Object.keys(value).forEach(function (k) { out[k] = redactDiagnostic(value[k], k); });
       return out;
     }
     return value;
-  }
-
-  function redactConsole(value) {
-    try { return redactDiagnostic(JSON.parse(JSON.stringify(value))); }
-    catch (e) { return '[unserializable]'; }
   }
 
   function resourceInfo(url) {
@@ -141,9 +128,36 @@
     return info;
   }
 
+  // Lampa.Template.get interpolates through String.replace and then expands
+  // nested templates. Keep external text separate from the plugin's markup.
+  function htmlText(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+      .replace(/\$/g, '&#36;').replace(/\{/g, '&#123;').replace(/\}/g, '&#125;');
+  }
+
   function mediaUrl(value) {
-    // Do not reserialize, decode, upgrade http, or rewrite a signed URL.
-    return typeof value === 'string' && /^https?:\/\/[^\s]+$/i.test(value) ? value : null;
+    // Validate without reserializing: signed media URLs must stay byte-exact.
+    if (typeof value !== 'string' || !/^https?:\/\/[^/?#]/i.test(value) ||
+        /[\s\x00-\x1f\x7f\\<>"\x60]/.test(value)) return null;
+    try {
+      var parsed = new URL(value);
+      if (!parsed.hostname || parsed.username || parsed.password) return null;
+    } catch (e) { return null; }
+    return value;
+  }
+
+  // API credentials always require HTTPS. The optional LAN logger also
+  // supports an explicit private IPv4 address or loopback over HTTP.
+  function serviceBase(value, allowLocalHttp) {
+    if (typeof value !== 'string') return '';
+    var base = value.trim().replace(/\/+$/, '');
+    if (!mediaUrl(base) || /[?#]/.test(base)) return '';
+    var parsed = new URL(base);
+    if (parsed.protocol === 'https:') return base;
+    var local = /^(localhost|\[::1\]|(?:127|10)\.\d+\.\d+\.\d+|(?:192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+)$/i;
+    return allowLocalHttp && local.test(parsed.hostname) ? base : '';
   }
 
   function numberValue(value) {
@@ -198,8 +212,9 @@
     season = numberValue(season);
     episode = numberValue(episode);
     if (season === null || episode === null) return null;
-    return (episodes || []).find(function (e) {
-      return numberValue(e.episode_number) === episode &&
+    if (!Array.isArray(episodes)) return null;
+    return episodes.find(function (e) {
+      return e && numberValue(e.episode_number) === episode &&
         (e.season_number == null || numberValue(e.season_number) === season);
     }) || null;
   }
@@ -252,13 +267,21 @@
     var queue       = [];
     var maxQueue    = 500;
     var endpoint    = '';
-    var flushing    = false;
+    var inFlight    = null;
     var flushTimer  = null;
     var FLUSH_DELAY = 250; // fast flush so we don't miss player error bursts
 
     function readEndpoint() {
-      var v = Lampa.Storage.get(KEY_LOG_URL, '') || '';
-      endpoint = String(v).replace(/\/+$/, '');
+      var next = serviceBase(Lampa.Storage.get(KEY_LOG_URL, ''), true);
+      if (next === endpoint) return;
+      endpoint = next;
+      // A new destination must never inherit the old destination's records.
+      clearTimeout(flushTimer);
+      flushTimer = null;
+      queue = [];
+      var old = inFlight;
+      inFlight = null;
+      if (old) { try { old.abort(); } catch (e) {} }
     }
 
     function platform() {
@@ -289,56 +312,50 @@
     }
 
     function add(level, tag, message, data) {
-      var rec = {
-        session: sessionId,
-        plat:    platform(),
-        level:   level,
-        ts:      Date.now(),
-        tag:     tag,
-        message: message
-      };
       var safe = safeData(data);
-      if (safe !== undefined) rec.data = safe;
-
-      rec.message = redactDiagnostic(message);
-      consolePrint(level, tag, rec.message, safe);
-
+      var text = redactDiagnostic(message);
+      consolePrint(level, tag, text, safe);
       if (!endpoint) return;
-      queue.push(rec);
+
+      // Messages are fixed event labels. Export only numeric diagnostics.
+      var metrics = {};
+      if (safe && typeof safe === 'object') {
+        ['http', 'status', 'count', 'attempt', 'playlist', 'subs', 'voiceIdx', 'voicesAvailable',
+          'totalEpisodes', 'seasons', 'videos', 'files', 'audios'].forEach(function (k) {
+          if (typeof safe[k] === 'number' && isFinite(safe[k])) metrics[k] = safe[k];
+        });
+      }
+      queue.push({ session: sessionId, plat: platform(), level: level, ts: Date.now(),
+        tag: tag, message: text, data: metrics });
       if (queue.length > maxQueue) queue.splice(0, queue.length - maxQueue);
       schedule();
     }
 
     function schedule() {
-      if (flushTimer || flushing || !endpoint) return;
+      if (flushTimer || inFlight || !endpoint) return;
       flushTimer = setTimeout(flush, FLUSH_DELAY);
     }
 
     function flush() {
       flushTimer = null;
-      if (flushing || !endpoint || queue.length === 0) return;
-      flushing = true;
-
-      var batch = queue.slice();
+      if (inFlight || !endpoint || queue.length === 0) return;
+      // Best effort: drop a failed batch instead of retrying at 4 Hz forever.
+      var batch = queue.splice(0, queue.length);
+      var xhr = null;
+      function done() {
+        if (inFlight !== xhr) return;
+        inFlight = null;
+        if (queue.length) schedule();
+      }
       try {
-        var xhr = new XMLHttpRequest();
+        xhr = new XMLHttpRequest();
+        inFlight = xhr;
         xhr.open('POST', endpoint + '/logs', true);
         xhr.setRequestHeader('Content-Type', 'application/json');
         xhr.timeout = 6000;
-        xhr.onreadystatechange = function () {
-          if (xhr.readyState !== 4) return;
-          flushing = false;
-          if (xhr.status >= 200 && xhr.status < 300) {
-            queue.splice(0, batch.length);
-          }
-          if (queue.length > 0 && endpoint) schedule();
-        };
-        xhr.ontimeout = function () { flushing = false; };
-        xhr.onerror   = function () { flushing = false; };
+        xhr.onload = xhr.ontimeout = xhr.onerror = xhr.onabort = done;
         xhr.send(JSON.stringify(batch));
-      } catch (e) {
-        flushing = false;
-      }
+      } catch (e) { done(); }
     }
 
     readEndpoint();
@@ -351,63 +368,6 @@
       reload:  readEndpoint,
       session: function () { return sessionId; },
       flush:   flush
-    };
-  })();
-
-  // global error capture from anywhere in the plugin
-  window.addEventListener('error', function (ev) {
-    if (!ev || !ev.message) return;
-    if (String(ev.message).indexOf('KP') === -1 &&
-        String(ev.filename || '').indexOf('kp.js') === -1) return;
-    Logger.error('window', ev.message, {
-      file: ev.filename, line: ev.lineno, col: ev.colno
-    });
-  });
-
-  // hook console.error/warn/log so HLS / video / network errors that bubble
-  // through hls.js or Tizen AVPlayer get forwarded to our remote log.
-  (function () {
-    var origError = console.error;
-    var origWarn  = console.warn;
-    var origLog   = console.log;
-    var KEEP = /hls|video|m3u8|cdn|player|tizen|avplay|networkerror|levelloaderror|fragloaderror|manifestloaderror|mediaerror|bufferappenderror|audiocodec|videocodec|fmp4|fragmented|track|src|fetch|xhr|ajax|cors|origin|kinopub|kp/i;
-    function format(args) {
-      try {
-        return Array.prototype.slice.call(args).map(function (a) {
-          if (a == null) return String(a);
-          if (typeof a === 'string') return a;
-          if (a instanceof Error) return a.name + ': ' + a.message;
-          try { return JSON.stringify(a); } catch (e) { return String(a); }
-        }).join(' ');
-      } catch (e) { return ''; }
-    }
-    // ALL console.error reports (no filter — errors are rare, want every one)
-    console.error = function () {
-      try {
-        var m = format(arguments);
-        // skip our own [KP:...] log echoes to avoid feedback
-        if (m.indexOf('[KP:') !== 0) Logger.error('console', m.slice(0, 1000));
-      } catch (e) {}
-      return origError.apply(console, Array.prototype.map.call(arguments, redactConsole));
-    };
-    console.warn = function () {
-      try {
-        var m = format(arguments);
-        if (m.indexOf('[KP:') !== 0 && KEEP.test(m)) {
-          Logger.warn('console', m.slice(0, 1000));
-        }
-      } catch (e) {}
-      return origWarn.apply(console, Array.prototype.map.call(arguments, redactConsole));
-    };
-    // log filter is strict — too noisy otherwise
-    console.log = function () {
-      try {
-        var m = format(arguments);
-        if (m.indexOf('[KP:') !== 0 && KEEP.test(m)) {
-          Logger.debug('console', m.slice(0, 1000));
-        }
-      } catch (e) {}
-      return origLog.apply(console, Array.prototype.map.call(arguments, redactConsole));
     };
   })();
 
@@ -444,17 +404,31 @@
     var KEY_DEVICE_ID = 'kp_device_id_v1';
     var KEY_DEVICE_INFO = 'kp_device_info_v1';
 
+    var proxyWarningShown = false;
     var authRevision = 0;
     var deviceRevision = -1;
     var refreshFlight = null;
 
-    function tokenAccess()  { return Lampa.Storage.get(KEY_TOKEN, ''); }
-    function tokenRefresh() { return Lampa.Storage.get(KEY_REFRESH, ''); }
+    function validToken(value) {
+      return typeof value === 'string' && !!value && !/[\s\x00-\x1f\x7f]/.test(value);
+    }
+    function tokenAccess() {
+      var value = Lampa.Storage.get(KEY_TOKEN, '');
+      return validToken(value) ? value : '';
+    }
+    function tokenRefresh() {
+      var value = Lampa.Storage.get(KEY_REFRESH, '');
+      return validToken(value) ? value : '';
+    }
+    function validGrant(json) {
+      return json && !json.error && validToken(json.access_token) &&
+        (json.refresh_token == null || json.refresh_token === '' || validToken(json.refresh_token));
+    }
 
     function saveTokens(access, refresh, expires) {
       Lampa.Storage.set(KEY_TOKEN, access || '');
       if (refresh) Lampa.Storage.set(KEY_REFRESH, refresh);
-      Lampa.Storage.set(KEY_TOKEN_EXPIRY, expires > 0 ? Date.now() + expires * 1000 : 0);
+      Lampa.Storage.set(KEY_TOKEN_EXPIRY, expires > 0 && isFinite(expires * 1000) ? Date.now() + expires * 1000 : 0);
     }
     function setTokens(access, refresh, expires) {
       authRevision++;
@@ -494,10 +468,10 @@
     }
 
     function proxify(url) {
-      var p = (Lampa.Storage.get(KEY_PROXY, '') || '').replace(/\/+$/, '');
-      if (!p) return url;
-      // append URL — most CORS-proxies accept this format (cors.byskaz.ru/<full_url>)
-      return p + '/' + url;
+      var configured = Lampa.Storage.get(KEY_PROXY, '');
+      if (!configured || (typeof configured === 'string' && !configured.trim())) return url;
+      var base = serviceBase(configured, false);
+      return base ? base + '/' + url : null;
     }
 
     function commonForm(extra) {
@@ -518,20 +492,31 @@
       net.timeout(timeoutMs || 15000);
 
       var params = { headers: headers || {} };
-      if (method === 'POST') {
-        // Lampa.Reguest treats post_data argument as POST body and forces method=POST
-      }
 
       var fullUrl = proxify(url);
+      if (!fullUrl) {
+        Logger.warn('api', 'invalid HTTPS proxy configuration');
+        if (!proxyWarningShown && Lampa.Noty) {
+          proxyWarningShown = true;
+          Lampa.Noty.show(Lampa.Lang.translate('kp_invalid_proxy'));
+        }
+        if (error) error({}, 'invalid_proxy');
+        return;
+      }
 
-      // .silent(url, complite, error, post_data?, params?) — params.headers supported.
+      proxyWarningShown = false;
+      // Some Lampa adapters return JSON strings. Normalize them once.
       net.silent(fullUrl, function (json) {
         if (!current()) return;
+        if (typeof json === 'string') {
+          try { json = JSON.parse(json); }
+          catch (e) { error({}, 'bad_response'); return; }
+        }
         success(json);
       }, function (xhr, status) {
         if (!current()) return;
         error(xhr || {}, status);
-      }, postData || false, params);
+      }, method === 'POST' ? postData : false, params);
     }
 
     function deviceCode(network, success, error) {
@@ -541,15 +526,13 @@
         { 'Content-Type': 'application/x-www-form-urlencoded' },
         network,
         function (json) {
-          // Lampa.Reguest may already parse JSON; tolerate both
-          if (typeof json === 'string') { try { json = JSON.parse(json); } catch (e) {} }
-          if (json && json.code) {
-            Logger.info('auth', 'device code received', {
-              user_code: json.user_code, expires_in: json.expires_in, interval: json.interval
-            });
+          if (json && typeof json.code === 'string' && json.code.trim() &&
+              ((typeof json.user_code === 'string' && json.user_code.trim()) ||
+               (typeof json.user_code === 'number' && isFinite(json.user_code)))) {
+            Logger.info('auth', 'device code received');
             success(json);
           } else {
-            Logger.error('auth', 'device code unexpected response', json);
+            Logger.error('auth', 'device code unexpected response');
             error({}, 'bad_response');
           }
         },
@@ -569,15 +552,14 @@
         network,
         function (json) {
           if (revision !== authRevision || (isActive && !isActive())) return;
-          if (typeof json === 'string') { try { json = JSON.parse(json); } catch (e) {} }
-          if (json && json.access_token) {
+          if (validGrant(json)) {
             Logger.info('auth', 'access_token received');
             setTokens(json.access_token, json.refresh_token, Number(json.expires_in));
             success(json);
           } else if (json && (json.error === 'authorization_pending' || json.error === 'slow_down')) {
             pending(json);
           } else {
-            Logger.warn('auth', 'unexpected device_token response', json);
+            Logger.warn('auth', 'unexpected device_token response');
             if (error) error({}, 'bad_response');
           }
         },
@@ -588,7 +570,7 @@
           if (resp && (resp.error === 'authorization_pending' || resp.error === 'slow_down')) {
             pending(resp);
           } else {
-            Logger.error('auth', 'device_token error', { http: xhr && xhr.status, status: status, body: resp });
+            Logger.error('auth', 'device_token error', { http: xhr && xhr.status, status: status });
             error(xhr, status);
           }
         },
@@ -633,13 +615,12 @@
           if (flight.revision !== authRevision || tokenRefresh() !== flight.token) {
             flight.finish(null, {}, 'auth_changed'); return;
           }
-          if (typeof json === 'string') { try { json = JSON.parse(json); } catch (e) {} }
-          if (json && json.access_token) {
+          if (validGrant(json)) {
             saveTokens(json.access_token, json.refresh_token, Number(json.expires_in));
             Logger.info('auth', 'token refreshed');
             flight.finish(json);
           } else {
-            Logger.error('auth', 'refresh empty response', json);
+            Logger.error('auth', 'refresh empty response');
             flight.finish(null, {}, 'empty');
           }
         },
@@ -681,7 +662,7 @@
       if (params) {
         var parts = [];
         for (var k in params) {
-          if (params.hasOwnProperty(k) && params[k] !== undefined && params[k] !== null) {
+          if (Object.prototype.hasOwnProperty.call(params, k) && params[k] !== undefined && params[k] !== null) {
             parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(params[k]));
           }
         }
@@ -694,7 +675,7 @@
         if (error) error({ status: 401 }, 'no_token');
         return;
       }
-      Logger.debug('api', 'GET ' + path, params);
+      Logger.debug('api', 'GET');
 
       call('GET', url, false,
         { 'Authorization': 'Bearer ' + t },
@@ -709,14 +690,13 @@
             else if (error) error({}, 'token_changed');
             return;
           }
-          Logger.debug('api', 'GET ' + path + ' ok');
+          Logger.debug('api', 'GET ok');
           success(json);
         },
         function (xhr, status) {
           if (revision !== authRevision) { if (error) error({}, 'auth_changed'); return; }
-          Logger.warn('api', 'GET ' + path + ' err', {
-            http: xhr && xhr.status, status: status,
-            body: (xhr && xhr.responseText || '').slice(0, 200)
+          Logger.warn('api', 'GET err', {
+            http: xhr && xhr.status, status: status
           });
           if (xhr && xhr.status === 401 && !_retried) {
             // A late 401 may concern the token rotated by another request.
@@ -758,7 +738,7 @@
       if (body && typeof body === 'object') {
         var parts = [];
         for (var k in body) {
-          if (body.hasOwnProperty(k) && body[k] !== undefined && body[k] !== null) {
+          if (Object.prototype.hasOwnProperty.call(body, k) && body[k] !== undefined && body[k] !== null) {
             parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(body[k]));
           }
         }
@@ -766,18 +746,18 @@
       } else {
         bodyStr = String(body || '');
       }
-      Logger.debug('api', 'POST ' + path, body);
+      Logger.debug('api', 'POST');
 
       call('POST', url, bodyStr,
         { 'Authorization': 'Bearer ' + t, 'Content-Type': 'application/x-www-form-urlencoded' },
         network,
         function (json) {
           if (revision !== authRevision) { if (error) error({}, 'auth_changed'); return; }
-          Logger.debug('api', 'POST ' + path + ' ok'); success(json);
+          Logger.debug('api', 'POST ok'); success(json);
         },
         function (xhr, status) {
           if (revision !== authRevision) { if (error) error({}, 'auth_changed'); return; }
-          Logger.warn('api', 'POST ' + path + ' err', { http: xhr && xhr.status, status: status });
+          Logger.warn('api', 'POST err', { http: xhr && xhr.status, status: status });
           if (xhr && xhr.status === 401 && !_retried) {
             if (tokenAccess() && tokenAccess() !== t) {
               apiPost(network, path, body, success, error, true); return;
@@ -813,6 +793,8 @@
         api(network, '/items/search', params, ok, err);
       },
       item: function (network, id, ok, err) {
+        id = numberValue(id);
+        if (!id) { if (err) err({}, 'invalid_item'); return; }
         api(network, '/items/' + id, null, ok, err);
       },
       profile: function (network, ok, err) {
@@ -825,6 +807,10 @@
         api(network, '/references/server-location', null, ok, err);
       },
       saveDeviceSettings: function (network, deviceId, settings, ok, err) {
+        if (!deviceId || !/^[a-z0-9_-]+$/i.test(String(deviceId))) {
+          if (err) err({}, 'invalid_device');
+          return;
+        }
         apiPost(network, '/device/' + deviceId + '/settings', settings, ok, err);
       },
       deviceNotify: function (network, info, ok, err) {
@@ -923,16 +909,11 @@
     network = flight.net;
     var info = detectDeviceInfo();
     delete info._platform;
-    function parsed(response) {
-      if (typeof response === 'string') { try { return JSON.parse(response); } catch (e) { return null; } }
-      return response;
-    }
     function failed(xhr, status) { flight.finish(false, xhr, status); }
     function accepted(response) {
       return response && !response.error && !(Number(response.status) >= 400);
     }
     KP.deviceInfo(network, function (response) {
-      response = parsed(response);
       if (!accepted(response) || !response.device || !response.device.id) {
         Logger.warn('identity', 'linked device not confirmed');
         failed({}, 'no_device'); return;
@@ -941,11 +922,14 @@
       KP.rememberDevice(response.device, false);
       Logger.info('identity', 'linked API device confirmed', { deviceId: response.device.id });
       KP.deviceNotify(network, info, function (result) {
-        if (!accepted(parsed(result))) { failed({}, 'device_notify'); return; }
+        if (!accepted(result)) { failed({}, 'device_notify'); return; }
         KP.setDeviceReady(); flight.finish(true);
       }, function (xhr, status) {
         Logger.warn('identity', 'notify failed', { http: xhr && xhr.status, status: status });
-        if (status === 'auth_changed' || !KP.hasToken()) { failed(xhr, status); return; }
+        if (status === 'auth_changed' || status === 'no_refresh_token' || !KP.hasToken() ||
+            (xhr && (xhr.status === 401 || xhr.status === 403))) {
+          failed(xhr, status); return;
+        }
         KP.setDeviceReady(); flight.finish(true);
       });
     }, function (xhr, status) {
@@ -971,7 +955,7 @@
   // the source filter) actually take effect on Tizen / hls.js.
   var pendingVoice = null;
 
-  // The currently active voice label, kept fresh whenever toPlayElement runs.
+  // Only a launch or an in-player voice switch updates the active label.
   // Used by setupNextEpisodeLabelOverride() to repaint the
   // `.player-panel__next-episode-name` DOM with the voice instead of the
   // next-episode title (per user request — that hint is more useful here).
@@ -982,92 +966,7 @@
   // Player/destroy to decide between full filter+chips rebuild (flashes the
   // season grid) vs lightweight chip-only refresh.
   var voiceChangedInPlayer = false;
-
-  /**
-   * Applies an audio-track switch on the currently active player. Idempotent —
-   * safe to call multiple times. Returns true if a backend handled it.
-   *
-   * Tizen native: webapis.avplay.setSelectTrack('AUDIO', native_idx)
-   * HTML5 + hls.js: hls.audioTrack = idx (Lampa might not expose hls instance,
-   *   we try a few common attachment patterns)
-   */
-  /**
-   * BARE-mode diagnostic — fetch the master.m3u8 of the stream we're about to
-   * play and log its key lines (#EXT-X-STREAM-INF for video levels with codecs
-   * and bitrates, #EXT-X-MEDIA for audio tracks). This adds a network request;
-   * Apple delegated players skip it. Helps identify HEVC main10 vs AVC,
-   * how many audio tracks, what bitrates, etc.
-   */
-  function dumpStreamManifest(url) {
-    if (!url) return;
-    try {
-      var xhr = new XMLHttpRequest();
-      xhr.open('GET', url, true);
-      xhr.timeout = 5000;
-      xhr.onload = function () {
-        if (xhr.status < 200 || xhr.status >= 300) {
-          Logger.warn('manifest', 'fetch non-2xx', { status: xhr.status, url: url });
-          return;
-        }
-        var body = xhr.responseText || '';
-        // Keep only the diagnostic-relevant lines so we don't flood the log
-        // with thousands of segment URIs.
-        var lines = body.split(/\r?\n/);
-        var keep = [];
-        for (var i = 0; i < lines.length && keep.length < 100; i++) {
-          var l = lines[i];
-          if (!l) continue;
-          if (l.indexOf('#EXT-X-STREAM-INF') === 0 ||
-              l.indexOf('#EXT-X-MEDIA') === 0 ||
-              l.indexOf('#EXT-X-VERSION') === 0 ||
-              l.indexOf('#EXT-X-INDEPENDENT-SEGMENTS') === 0 ||
-              l.indexOf('#EXT-X-MAP') === 0 ||
-              (l.indexOf('#EXTM3U') === 0)) {
-            keep.push(l);
-          } else if (l.indexOf('#EXT-X-STREAM-INF') >= 0 || (i > 0 && lines[i - 1].indexOf('#EXT-X-STREAM-INF') === 0)) {
-            // capture variant playlist URL line right after STREAM-INF
-            keep.push(l);
-          }
-        }
-        Logger.info('manifest', 'master.m3u8', {
-          url:      url,
-          length:   body.length,
-          lineCount: lines.length,
-          keep:     keep
-        });
-      };
-      xhr.onerror   = function () { Logger.warn('manifest', 'fetch error', { url: url }); };
-      xhr.ontimeout = function () { Logger.warn('manifest', 'fetch timeout', { url: url }); };
-      xhr.send();
-    } catch (e) {
-      Logger.warn('manifest', 'dump failed', String(e));
-    }
-  }
-
-  /**
-   * BARE-mode diagnostic — dumps Tizen AVPlayer's view of the stream once it
-   * has parsed metadata. Shows actual codec strings, bitrate, resolution per
-   * video/audio track that the hardware decoder picked up. Use to compare
-   * stable vs crashing streams.
-   */
-  function dumpAvplayTracks(source) {
-    try {
-      if (!window.webapis || !window.webapis.avplay) return;
-      var info  = (typeof window.webapis.avplay.getTotalTrackInfo === 'function')
-                    ? (window.webapis.avplay.getTotalTrackInfo() || []) : [];
-      var state = (typeof window.webapis.avplay.getState === 'function')
-                    ? window.webapis.avplay.getState() : '?';
-      // extra is JSON-encoded codec/bitrate/resolution per track
-      var dump = info.map(function (t) {
-        var ex = {};
-        try { if (t.extra_info) ex = JSON.parse(t.extra_info); } catch (e) { ex = { _raw: t.extra_info }; }
-        return { index: t.index, type: t.type, extra: ex };
-      });
-      Logger.info('avplay', source, { state: state, tracks: dump });
-    } catch (e) {
-      Logger.warn('avplay', 'dump failed', String(e));
-    }
-  }
+  var refreshFilterAndChips = null;
 
   /**
    * Monkey-patch Lampa.PlayerVideo.url() to force change_quality=true for our
@@ -1101,7 +1000,7 @@
     var origUrl = Lampa.PlayerVideo.url;
     Lampa.PlayerVideo.url = function (src, change_quality) {
       if (Lampa.Platform.is('tizen') && !change_quality && typeof src === 'string' &&
-          KP_PROXY_URL && src.indexOf(KP_PROXY_URL) === 0) {
+          KP_PROXY_URL && src.indexOf(KP_PROXY_URL + '/manifest-proxy?') === 0) {
         Logger.info('player', 'forcing change_quality=true for proxy URL (skip hls.js parse)');
         return origUrl.call(this, src, true);
       }
@@ -1126,6 +1025,8 @@
    * behaviour and can re-enter after kpProxyAvailable flips to true.
    */
   function checkProxyAvailability(attempt) {
+    var format = Lampa.Storage.get(KEY_FORMAT, 'auto');
+    if (!Lampa.Platform.is('tizen') || (format !== 'auto' && format !== 'hls4')) return;
     attempt = attempt || 1;
     var url = KP_PROXY_URL.replace(/\/+$/, '') + '/health';
     try {
@@ -1133,17 +1034,14 @@
       xhr.open('GET', url, true);
       xhr.timeout = 10000;
       xhr.onload = function () {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          kpProxyAvailable = true;
-          var info = '';
-          try {
-            var j = JSON.parse(xhr.responseText || '{}');
-            info = (j.service || '') + ' v' + (j.version || '?');
-          } catch (e) {}
-          Logger.info('proxy', 'available', { url: KP_PROXY_URL, info: info, attempt: attempt });
+        var health = null;
+        try { health = JSON.parse(xhr.responseText); } catch (e) {}
+        kpProxyAvailable = !!(xhr.status >= 200 && xhr.status < 300 &&
+          health && health.ok === true && health.service === 'lampa-kinopub-proxy');
+        if (kpProxyAvailable) {
+          Logger.info('proxy', 'available', { attempt: attempt });
         } else {
-          kpProxyAvailable = false;
-          Logger.warn('proxy', 'health non-2xx, fallback to HLS2', { status: xhr.status, attempt: attempt });
+          Logger.warn('proxy', 'invalid health response, fallback to HLS2', { status: xhr.status, attempt: attempt });
           scheduleProxyRetry(attempt);
         }
       };
@@ -1174,128 +1072,6 @@
     }, 30000);
   }
 
-  /* ──────────────────────────────────────────────────────────────────── *
-   *  v1.0.66 — Voice-sync (cross-device snapshot of voice prefs).        *
-   *  Backend: same VPS as manifest-proxy, endpoints /voice-sync/<u>/<s>. *
-   *  Storage: per (kinopub username, TMDB show id). No auth.             *
-   * ──────────────────────────────────────────────────────────────────── */
-
-  function kpVoiceSyncReady() {
-    return kpProxyAvailable === true && !!kpUserId;
-  }
-
-  function kpVoiceSyncBaseUrl() {
-    return KP_PROXY_URL.replace(/\/+$/, '') + '/voice-sync/' + encodeURIComponent(kpUserId);
-  }
-
-  function kpVoiceSyncPull(showId, cb) {
-    if (!kpVoiceSyncReady()) { cb({ ok: false, error: 'not_ready' }); return; }
-    var url = kpVoiceSyncBaseUrl() + '/' + encodeURIComponent(showId);
-    try {
-      var xhr = new XMLHttpRequest();
-      xhr.open('GET', url, true);
-      xhr.timeout = 4000;
-      xhr.onload = function () {
-        if (xhr.status === 404) { cb({ ok: true, snapshot: null }); return; }
-        if (xhr.status < 200 || xhr.status >= 300) { cb({ ok: false, status: xhr.status }); return; }
-        try { cb({ ok: true, snapshot: JSON.parse(xhr.responseText || 'null') }); }
-        catch (e) { cb({ ok: false, error: 'parse' }); }
-      };
-      xhr.onerror = xhr.ontimeout = function () { cb({ ok: false, error: 'network' }); };
-      xhr.send();
-    } catch (e) { cb({ ok: false, error: String(e) }); }
-  }
-
-  function kpVoiceSyncPushDebounced(showId, getSnapshotFn) {
-    if (!kpVoiceSyncReady()) return;
-    if (!showId) return;
-    if (kpVoiceSyncDebounce[showId]) clearTimeout(kpVoiceSyncDebounce[showId]);
-    kpVoiceSyncDebounce[showId] = setTimeout(function () {
-      delete kpVoiceSyncDebounce[showId];
-      var snap;
-      try { snap = getSnapshotFn(); }
-      catch (e) { Logger.warn('voicesync', 'snapshot build failed', String(e)); return; }
-      if (!snap) return;
-      snap.ts = Date.now();
-      try { snap.device = (Lampa.Platform.get && Lampa.Platform.get()) || 'unknown'; } catch (e) {}
-      var url = kpVoiceSyncBaseUrl() + '/' + encodeURIComponent(showId);
-      try {
-        var xhr = new XMLHttpRequest();
-        xhr.open('PUT', url, true);
-        xhr.timeout = 4000;
-        xhr.setRequestHeader('Content-Type', 'application/json');
-        xhr.onload = function () {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            Logger.debug('voicesync', 'push ok', { show: showId, ts: snap.ts });
-          } else {
-            Logger.warn('voicesync', 'push non-2xx', { show: showId, status: xhr.status });
-          }
-        };
-        xhr.onerror = xhr.ontimeout = function () {
-          Logger.warn('voicesync', 'push failed', { show: showId });
-        };
-        xhr.send(JSON.stringify(snap));
-      } catch (e) { Logger.warn('voicesync', 'push throw', String(e)); }
-    }, KP_VOICE_SYNC_DEBOUNCE_MS);
-  }
-
-  function kpVoiceSyncBuildSnapshot(showId) {
-    if (!showId) return null;
-    var data = Lampa.Storage.cache('online_choice_kpapi', 3000, {});
-    var choice = data[showId];
-    if (!choice) return null;
-    var snap = {
-      show_id: showId,
-      voice_key: choice.voice_key || '',
-      voices_by_season: choice.voices_by_season || {},
-      episodes: {}
-    };
-    try {
-      var em = Lampa.Storage.cache('kp_episode_voice', 5000, {});
-      snap.episodes = em || {};
-    } catch (e) {}
-    return snap;
-  }
-
-  function kpVoiceSyncApplySnapshot(showId, snap) {
-    if (!snap || !showId) return;
-    try {
-      var data = Lampa.Storage.cache('online_choice_kpapi', 3000, {});
-      if (!data[showId]) data[showId] = {};
-      var c = data[showId];
-      if (snap.voice_key)        c.voice_key = snap.voice_key;
-      if (snap.voices_by_season) c.voices_by_season = snap.voices_by_season;
-      Lampa.Storage.set('online_choice_kpapi', data);
-    } catch (e) { Logger.warn('voicesync', 'apply choice failed', String(e)); }
-    try {
-      if (snap.episodes && typeof snap.episodes === 'object') {
-        var em = Lampa.Storage.cache('kp_episode_voice', 5000, {});
-        Object.keys(snap.episodes).forEach(function (h) { em[h] = snap.episodes[h]; });
-        Lampa.Storage.set('kp_episode_voice', em);
-      }
-    } catch (e) { Logger.warn('voicesync', 'apply episodes failed', String(e)); }
-    Logger.info('voicesync', 'snapshot applied', {
-      show: showId,
-      season_voices: Object.keys(snap.voices_by_season || {}).length,
-      episodes: Object.keys(snap.episodes || {}).length
-    });
-  }
-
-  function kpVoiceSyncOnFull(movieId) {
-    if (!kpVoiceSyncReady()) return;
-    if (!movieId) return;
-    kpVoiceSyncPull(movieId, function (resp) {
-      if (resp.ok && resp.snapshot) kpVoiceSyncApplySnapshot(movieId, resp.snapshot);
-    });
-  }
-
-  function kpVoiceSyncOnChange(showId) {
-    if (!kpVoiceSyncReady()) return;
-    kpVoiceSyncPushDebounced(showId, function () {
-      return kpVoiceSyncBuildSnapshot(showId);
-    });
-  }
-
   /**
    * Build the proxy URL for a kinopub HLS4 master + chosen voice index.
    * Returns null if proxy is not available.
@@ -1305,11 +1081,11 @@
   // play.quality, so Lampa's native picker stays empty / disabled. To
   // bring it back, see [[project-kp-quality-picker]] memory note.
   function proxyUrlFor(masterUrl, voiceIndex, player) {
-    if (!useManifestProxy(player) || !masterUrl) return null;
+    if (!useManifestProxy(player) || !mediaUrl(masterUrl) || !numberValue(voiceIndex)) return null;
     var base = KP_PROXY_URL.replace(/\/+$/, '');
     return base + '/manifest-proxy?master=' +
            encodeURIComponent(masterUrl) +
-           '&voice=' + voiceIndex;
+           '&voice=' + numberValue(voiceIndex);
   }
 
   /**
@@ -1337,9 +1113,9 @@
    *
    * Closes over (label, key, url, element, choice, voiceoversRef).
    */
-  function buildVoiceSwapCallback(label, key, url, element, choice, voiceoversRef, showId) {
-    return function (item) {
-      var swapUrl = (item && item.url) || url;
+  function buildVoiceSwapCallback(label, key, url, element, choice, voiceoversRef, saveChoice) {
+    return function () {
+      var swapUrl = url;
       Logger.info('voice', 'in-player switch', {
         label: label, key: key, url: (swapUrl || '').slice(0, 80) + '...'
       });
@@ -1359,15 +1135,18 @@
       // ── Update kp_episode_voice (per-episode watched-voice memory) so the
       // chip on the card behind the player flips to reflect the new voice ─
       try {
-        if (element && element.timeline_hash) {
+        if (element && element.timeline_hash != null) {
           var watchedMap = Lampa.Storage.cache('kp_episode_voice', 5000, {});
           watchedMap[element.timeline_hash] = key;
           Lampa.Storage.set('kp_episode_voice', watchedMap);
         }
       } catch (e) { Logger.warn('voice', 'episode-voice persist failed', String(e)); }
 
-      // v1.0.66: push voice-sync to VPS (debounced)
-      try { if (showId) kpVoiceSyncOnChange(showId); } catch (vse) {}
+      // Persist through the same Lampa storage key as the episode filter.
+      if (saveChoice && choice) {
+        try { saveChoice(choice); }
+        catch (e) { Logger.warn('voice', 'could not save voice choice'); }
+      }
 
       // ── Update the in-DOM next-episode-name label (we own this) ────────
       try { currentVoiceLabel = label; } catch (e) {}
@@ -1761,6 +1540,7 @@
    * any playlist refresh / next-prev navigation.
    */
   var nextLabelObserver = null;
+  var nextLabelTimer = null;
   function setupNextEpisodeLabelOverride() {
     if (KP_BARE_MODE) {
       Logger.info('player-ui', 'BARE mode — skipping next-episode-name override');
@@ -1768,7 +1548,9 @@
     }
     cleanupNextEpisodeLabelOverride(); // ensure single instance
 
-    setTimeout(function () {
+    if (!currentVoiceLabel) return;
+    nextLabelTimer = setTimeout(function () {
+      nextLabelTimer = null;
       var el = document.querySelector('.player-panel__next-episode-name');
       if (!el) {
         Logger.warn('player-ui', '.player-panel__next-episode-name not found in DOM (Lampa version may differ)');
@@ -1788,7 +1570,8 @@
       try {
         nextLabelObserver = new MutationObserver(function () {
           // defer to let Lampa's update settle, then override
-          setTimeout(applyLabel, 0);
+          clearTimeout(nextLabelTimer);
+          nextLabelTimer = setTimeout(applyLabel, 0);
         });
         nextLabelObserver.observe(el, {
           childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['class']
@@ -1801,6 +1584,8 @@
   }
 
   function cleanupNextEpisodeLabelOverride() {
+    clearTimeout(nextLabelTimer);
+    nextLabelTimer = null;
     if (nextLabelObserver) {
       try { nextLabelObserver.disconnect(); } catch (e) {}
       nextLabelObserver = null;
@@ -1836,21 +1621,7 @@
       ['tvospro', 'tvos', 'tvosl'].indexOf(detectActualPlayer(player)) !== -1;
   }
 
-  /**
-   * Resolves the URL field key (http|hls|hls2|hls4) to use when picking a stream.
-   *
-   * Auto mode resolves to HLS2 universally as of v1.0.28, after diagnosis
-   * showed HLS4 (fMP4 with multi-audio master playlists — 12 voices × 4
-   * resolutions = 48 audio entries + subs) overloads the Tizen 9.0 AVPlayer
-   * demuxer at 4K. Symptom was state=PLAYING with no video frames — looks
-   * like a black screen with infinite loading. HLS2 (TS, single-audio per
-   * stream → 2 tracks total) plays reliably including HEVC main10 4K.
-   *
-   * The Lampa built-in HTML5 player has always required HLS2 because Lampa
-   * bundles an old hls.js that doesn't parse fMP4 segments.
-   *
-   * Both player paths therefore land on HLS2.
-   */
+  // Only Tizen needs a reduced HLS4 master. Other players use their own adapters.
   function useManifestProxy(player) {
     player = detectActualPlayer(player);
     var setting = formatOverride || Lampa.Storage.get(KEY_FORMAT, 'auto');
@@ -1872,7 +1643,7 @@
     }
     if (formatOverride) return formatOverride;
     var setting = Lampa.Storage.get(KEY_FORMAT, 'auto');
-    if (setting && setting !== 'auto') return setting;
+    if (['http', 'hls', 'hls2', 'hls4'].indexOf(setting) !== -1) return setting;
 
     // The tvOS shell needs the complete server master with its audio groups.
     // It owns audio selection. Generic external apps, browser playback and
@@ -1900,7 +1671,7 @@
   function audioCodec(a) {
     if (!a) return '';
     if (typeof a.codec === 'string') return a.codec;
-    if (a.format && a.format.title)  return a.format.title;
+    if (a.format && typeof a.format.title === 'string') return a.format.title;
     if (typeof a.audio_codec === 'string') return a.audio_codec;
     return '';
   }
@@ -1920,8 +1691,28 @@
     // 03 and 04 both "Многоголосый 1W (RUS) AAC") stay DISTINCT in filter
     // sidebar + storage. When debug ends, restore production behaviour
     // (drop the index suffix → codec-twins collapse into a single entry).
-    var idx = (typeof a.index === 'number') ? a.index : '';
+    var idx = numberValue(a.index);
+    if (idx === null) idx = '';
     return (a.lang || '') + '|' + t + '|' + au + '|' + c + '|' + idx;
+  }
+
+  function voiceIndexFor(audios, key) {
+    // Prefer the exact track, including its index, to keep codec twins distinct.
+    // The same dub can have a different index in the next episode.
+    var match = -1;
+    if (key && typeof key === 'string') {
+      var identity = key.replace(/\|\d*$/, '');
+      for (var i = 0; i < audios.length; i++) {
+        var candidate = voiceKey(audios[i]);
+        if (candidate === key) return i;
+        if (match < 0 && candidate.replace(/\|\d*$/, '') === identity) match = i;
+      }
+    }
+    return match >= 0 ? match : (audios.length ? 0 : -1);
+  }
+
+  function proxyVoiceNumber(audio, index) {
+    return numberValue(audio && audio.index) || (index >= 0 ? index + 1 : 1);
   }
 
   /**
@@ -2005,7 +1796,7 @@
    */
   function isVoiceVisible(a, context) {
     if (!a) return false;
-    var lang = (a.lang || '').toLowerCase();
+    var lang = String(a.lang || '').toLowerCase();
     var isRus = (lang === 'rus' || lang === 'ru');
     if (context === 'card')    return isRus;
     if (context === 'sidebar') return isRus || ((a.type && a.type.short_title) === 'Orig');
@@ -2019,7 +1810,8 @@
    */
   function studioAbbr(name) {
     if (!name) return '';
-    if (STUDIO_ABBR[name]) return STUDIO_ABBR[name];
+    name = String(name);
+    if (Object.prototype.hasOwnProperty.call(STUDIO_ABBR, name)) return STUDIO_ABBR[name];
     var words = String(name).split(/[\s\-.]+/).filter(Boolean);
     if (words.length >= 2 && words.length <= 4) {
       return words.map(function (w) { return w.charAt(0).toUpperCase(); }).join('');
@@ -2038,7 +1830,7 @@
     if (!a) return 'UNK';
     var author = (a.author && a.author.title) || '';
     var typeShort = (a.type && a.type.short_title) || '';
-    var typeFull  = (a.type && a.type.title) || '';
+    var typeFull  = String((a.type && a.type.title) || '');
 
     var primary;
     if (author) primary = studioAbbr(author);
@@ -2049,7 +1841,7 @@
     // Cards already filter to lang === 'rus' (isVoiceVisible 'card'), so the
     // "non-rus suffix" branch below is effectively dead — kept for safety
     // if isVoiceVisible policy changes.
-    var lang = (a.lang || '').toUpperCase();
+    var lang = String(a.lang || '').toUpperCase();
     if (lang && lang !== 'RUS' && lang !== 'RU') {
       primary += ' ' + lang.substring(0, 3);
     }
@@ -2094,7 +1886,7 @@
   }
 
   function voiceChipsHtml(audios, activeKey, watchedKey, hasProgress) {
-    if (!audios || !audios.length) return '';
+    if (!Array.isArray(audios) || !audios.length) return '';
     // A saved JS preference is not a report of the native shell's selected
     // track. Keep the API descriptions visible without a false selection.
     if (isTVOSNativePlayer()) { activeKey = ''; watchedKey = ''; }
@@ -2108,7 +1900,7 @@
     // Pass 1: build visible chips deduped by chipKey. Active/watched flags
     // are set in Pass 2/3 at chipKey-level so codec-twins (same voice in
     // different codec/index) merge into one colored chip.
-    var byChip = {};
+    var byChip = Object.create(null);
     var order  = [];
     audios.forEach(function (a) {
       if (!isVoiceVisible(a, 'card')) return;
@@ -2182,7 +1974,7 @@
       var classes = ['kp-voice-chip'];
       var ind = chipIndicatorClass(entry);
       if (ind) classes.push(ind);
-      return '<span class="' + classes.join(' ') + '">' + voiceChipText(entry.audio) + '</span>';
+      return '<span class="' + classes.join(' ') + '">' + htmlText(voiceChipText(entry.audio)) + '</span>';
     }).join('');
   }
 
@@ -2238,9 +2030,8 @@
    */
   function voiceLabel(a) {
     if (!a) return '';
-    var idx = (typeof a.index === 'number' && a.index > 0)
-              ? (a.index < 10 ? '0' + a.index : '' + a.index)
-              : '??';
+    var index = numberValue(a.index);
+    var idx = index ? (index < 10 ? '0' + index : String(index)) : '??';
     var sht = (a.type && a.type.short_title) || 'UNK';
     var aut = (a.author && a.author.title) || 'unknown';
     var c   = audioCodec(a);
@@ -2260,12 +2051,12 @@
   }
 
   function parseFiles(files) {
-    if (!files || !files.length) return [];
+    if (!Array.isArray(files)) return [];
     var arr = [];
     for (var i = 0; i < files.length; i++) {
       var f = files[i];
       var qs = f && (f.quality || f.q) || '';
-      var qn = parseInt(String(qs).replace(/[^0-9]/g, ''), 10) || 0;
+      var qn = numberValue(String(qs).replace(/[^0-9]/g, ''));
       if (!qn) continue;
       arr.push({
         quality: qn,
@@ -2304,7 +2095,6 @@
     var avail = files.filter(function (f) {
       return f.quality <= maxQ && pickUrl(f.urls);
     });
-    if (!avail.length && format !== 'http') avail = files.filter(function (f) { return pickUrl(f.urls); });
     if (!avail.length) return null;
 
     // sorted desc, so first is largest available
@@ -2324,10 +2114,12 @@
     });
 
     var url = pickUrl(best.urls);
+    var isMaster = format === 'hls4' && best.urls.hls4 === url;
 
     return {
       url: url,
       quality: quality,
+      hls4Master: isMaster,
       currentQuality: best.quality,
       label: best.label,
       file: best.file
@@ -2336,11 +2128,12 @@
 
   function pickNativeStream(files, format, target) {
     if (!files || !files.length) return null;
+    var cap = maxQuality();
     var wanted = target == null ? null : parseInt(String(target).replace(/[^0-9]/g, ''), 10);
     // Choose the requested file before checking its format. A missing HLS4
     // must not become another file or a video-only HLS2 rendition.
     var avail = files.filter(function (f) {
-      return wanted == null ? f.quality <= maxQuality() : f.quality === wanted;
+      return f.quality <= cap && (wanted == null || f.quality === wanted);
     });
     if (!avail.length) return null;
     var best = avail[0];
@@ -2351,17 +2144,21 @@
   }
 
   function buildSubtitles(subs) {
-    if (!subs || !subs.length) return [];
-    return subs.map(function (s) {
+    if (!Array.isArray(subs)) return [];
+    return subs.filter(function (s) { return s && mediaUrl(s.url); }).map(function (s) {
       return {
         label: (s.lang || s.title || 'sub') + (s.shift ? ' (' + s.shift + 's)' : ''),
         url:   s.url
       };
-    }).filter(function (s) { return !!s.url; });
+    });
+  }
+
+  function episodeNumberText(number) {
+    return (number < 10 ? '0' : '') + number;
   }
 
   function audioInfo(audios) {
-    if (!audios || !audios.length) return '';
+    if (!Array.isArray(audios) || !audios.length) return '';
     var names = [];
     audios.forEach(function (a) {
       var t = (a.lang || '') + (a.type && a.type.title ? ' / ' + a.type.title : '');
@@ -2373,11 +2170,7 @@
 
   /* ============================================================ *
    *  REGION SETUP                                                *
-   *  kinopub bakes ?loc=<region> into stream URLs based on the   *
-   *  device's serverLocation setting. Default for the xbmc       *
-   *  client is NL → laggy CDN. We pick a fast region (RU/UA/BY)  *
-   *  once after auth and write it back via POST /device/{id}/    *
-   *  settings.                                                   *
+   *  Only changed on explicit selection in plugin settings.       *
    * ============================================================ */
 
   function pickPreferredLocation(items) {
@@ -2402,7 +2195,7 @@
   function setupRegion(force, cb) {
     var done = function (ok, name) { try { cb && cb(!!ok, name || ''); } catch (e) {} };
 
-    if (!force && Lampa.Storage.get('kp_region_set', '') === '1') {
+    if (!force && String(Lampa.Storage.get('kp_region_set', '')) === '1') {
       Logger.debug('region', 'already set, skipping');
       return done(true, Lampa.Storage.get('kp_region_name', ''));
     }
@@ -2417,17 +2210,18 @@
     KP.deviceInfo(net, function (info) {
       // server can return { device: {...} } OR flat { id, hardware, ... }
       var device = (info && info.device) ? info.device : info;
-      var deviceId = device && (device.id || device.hardware);
+      var deviceId = device && device.id;
       if (!deviceId) {
-        Logger.error('region', 'no device id in /device/info', info);
+        Logger.error('region', 'no device id in /device/info');
         return done(false);
       }
       Logger.info('region', 'device id', { id: deviceId });
 
       KP.serverLocations(net, function (locs) {
         var items = (locs && (locs.items || locs.locations)) || (Array.isArray(locs) ? locs : []);
+        items = Array.isArray(items) ? items.filter(function (l) { return l && l.id != null; }) : [];
         if (!items.length) {
-          Logger.warn('region', 'no server locations available', locs);
+          Logger.warn('region', 'no server locations available');
           return done(false);
         }
         Logger.debug('region', 'available locations', items.map(function (l) {
@@ -2439,7 +2233,8 @@
 
         Logger.info('region', 'picking location', { id: pick.id, name: pick.name, location: pick.location });
 
-        KP.saveDeviceSettings(net, deviceId, { serverLocation: pick.id }, function () {
+        KP.saveDeviceSettings(net, deviceId, { serverLocation: pick.id }, function (reply) {
+          if (reply && (reply.error || Number(reply.status) >= 400)) return done(false);
           Lampa.Storage.set('kp_region_set', '1');
           Lampa.Storage.set('kp_region_name', pick.name || pick.location || '');
           Lampa.Storage.set('kp_region_id', String(pick.id));
@@ -2465,6 +2260,12 @@
 
   var auth_state = { modalOpen: false, pingTimer: null, network: null, cancel: null };
 
+  function hideAuthModal() {
+    if (!auth_state.modalOpen) return;
+    auth_state.modalOpen = false;
+    try { Lampa.Modal.close(); } catch (e) {}
+  }
+
   function closeAuthModal(reason) {
     var cancel = auth_state.cancel;
     auth_state.cancel = null;
@@ -2476,10 +2277,7 @@
       try { auth_state.network.clear(); } catch (e) {}
       auth_state.network = null;
     }
-    if (auth_state.modalOpen) {
-      auth_state.modalOpen = false;
-      try { Lampa.Modal.close(); } catch (e) {}
-    }
+    hideAuthModal();
     Logger.info('auth', 'modal closed', { reason: reason || 'manual' });
     if (reason !== 'ok' && cancel) cancel();
   }
@@ -2518,7 +2316,8 @@
     function showModal() {
       if ($('.modal').length) {
         Logger.warn('auth', 'modal already exists, skipping open');
-        return;
+        closeAuthModal('modal_busy');
+        return false;
       }
       var prevController = (Lampa.Controller.enabled() || {}).name || 'content';
       auth_state.modalOpen = true;
@@ -2527,11 +2326,12 @@
         html:  modal,
         size:  'medium',
         onBack: function () {
+          if (!auth_state.modalOpen || auth_state.network !== authNetwork) return;
           closeAuthModal('back');
           Lampa.Controller.toggle(prevController);
         },
         onSelect: function () {
-          if (!user_code) return;
+          if (!auth_state.modalOpen || auth_state.network !== authNetwork || !user_code) return;
           Lampa.Utils.copyTextToClipboard(user_code, function () {
             Lampa.Noty.show(Lampa.Lang.translate('kp_copied'));
           }, function () {
@@ -2539,30 +2339,33 @@
           });
         }
       });
+      return true;
     }
 
     client.deviceCode(authNetwork, function (json) {
       if (auth_state.network !== authNetwork) return;
       device_code = json.code;
-      user_code = json.user_code;
+      user_code = String(json.user_code);
       var interval = Math.max(5, Number(json.interval) || 5) * 1000;
       var deadline = Date.now() + Math.max(1, Number(json.expires_in) || 600) * 1000;
       modal.find('.selector').text(user_code);
 
-      showModal();
+      if (!showModal()) return;
 
       function poll() {
-        auth_state.pingTimer = null;
         if (!auth_state.modalOpen || auth_state.network !== authNetwork) return;
+        auth_state.pingTimer = null;
         if (Date.now() >= deadline) { closeAuthModal('expired'); Lampa.Noty.show(Lampa.Lang.translate('kp_auth_error')); return; }
         client.pollDeviceToken(authNetwork, device_code, function () {
-          closeAuthModal('ok');
+          // Keep the source's cancellation guard until device confirmation.
+          hideAuthModal();
           // Note: we do NOT touch device serverLocation here — kinopub has its
           // own per-device UI for that. Plugin only offers a manual trigger in
           // settings as a convenience.
           // Send device identity once we have token so kinopub UI shows
           // a friendly name instead of three "unknown".
-          notifyDeviceIdentity(new Lampa.Reguest(), function () {
+          notifyDeviceIdentity(authNetwork, function () {
+            closeAuthModal('ok');
             if (onSuccess) {
               try { onSuccess(); } catch (e) { Logger.error('auth', 'onSuccess threw', String(e)); }
             } else {
@@ -2574,7 +2377,7 @@
               }
             }
           }, function () {
-            if (onCancel) onCancel();
+            closeAuthModal('identity_error');
             Lampa.Noty.show(Lampa.Lang.translate('kp_auth_error'));
           });
         }, function (response) {
@@ -2593,6 +2396,11 @@
       closeAuthModal('init_error');
       Lampa.Noty.show(Lampa.Lang.translate('kp_auth_error'));
     });
+
+    // A previous activity can be destroyed after a new login has started.
+    return function () {
+      if (auth_state.network === authNetwork) closeAuthModal('component_destroy');
+    };
   }
 
   /* ============================================================ *
@@ -2612,11 +2420,11 @@
 
     if (!KP.hasToken()) {
       Logger.info('source', 'no token, opening auth modal');
-      openAuthModal(function () {
+      this.destroy = openAuthModal(function () {
         // Re-trigger the activity so the new token is used.
         try {
           var active = Lampa.Activity.active();
-          if (active) Lampa.Activity.replace(active);
+          if (active && active.activity === component.activity) Lampa.Activity.replace(active);
         } catch (e) { Logger.warn('source', 'replace after auth failed', String(e)); }
       });
       component.loading(false);
@@ -2635,7 +2443,7 @@
       var self = this;
       object = _object_;
 
-      var year = parseInt((object.movie.release_date || object.movie.first_air_date || '0000').slice(0, 4), 10);
+      var year = parseInt(String(object.movie.release_date || object.movie.first_air_date || '0000').slice(0, 4), 10);
       var orig = object.movie.original_name || object.movie.original_title || '';
       var rus  = object.movie.name || object.movie.title || '';
       // imdb id may live on the movie object itself or under external_ids
@@ -2647,23 +2455,13 @@
       var isSerial = !!(object.movie.name || object.movie.first_air_date || object.movie.number_of_seasons);
       var typeFilter = isSerial ? 'serial' : 'movie';
 
-      Logger.info('source', 'searchByTitle', {
-        query: query, year: year, orig: orig, rus: rus,
-        imdb: imdbRaw, imdbNum: imdbNum, type: typeFilter
-      });
-
+      Logger.info('source', 'searchByTitle');
       network.clear();
       KP.search(network, query, typeFilter, function (json) {
-        var items = (json && json.items) || [];
+        var items = json && Array.isArray(json.items) ? json.items.filter(function (c) {
+          return c && numberValue(c.id) > 0;
+        }) : [];
         Logger.info('source', 'search ok', { count: items.length });
-
-        if (items.length) {
-          // log top-5 raw candidates so we can see what kinopub actually returned
-          var preview = items.slice(0, 5).map(function (c) {
-            return { id: c.id, title: c.title, year: c.year, type: c.type, imdb: c.imdb };
-          });
-          Logger.debug('source', 'top candidates', preview);
-        }
 
         var card = null;
 
@@ -2728,11 +2526,11 @@
 
     this.find = function (id) {
       var self = this;
-      Logger.info('source', 'find() id=' + id);
+      Logger.info('source', 'fetch item');
       network.clear();
       KP.item(network, id, function (json) {
         if (!json || !json.item) {
-          Logger.warn('source', 'item empty', json);
+          Logger.warn('source', 'item empty');
           component.doesNotAnswer();
           return;
         }
@@ -2778,8 +2576,6 @@
           }
         }
         Logger.info('voice', 'user picked', { season: choice.season, name: choice.voice_name, key: choice.voice_key });
-        // v1.0.66: push voice-sync to VPS (debounced)
-        try { kpVoiceSyncOnChange(object.movie.id); } catch (e) {}
       }
       component.reset();
       buildFilter();
@@ -2787,7 +2583,7 @@
     };
 
     this.destroy = function () {
-      if (window._kpRefreshFilterAndChips === refreshHook) window._kpRefreshFilterAndChips = null;
+      if (refreshFilterAndChips === refreshHook) refreshFilterAndChips = null;
       refreshHook = null;
       Logger.debug('source', 'destroy');
       network.clear();
@@ -2809,8 +2605,8 @@
         year:         c.year,
         start_date:   c.year,
         rating:       c.imdb_rating || c.kinopoisk_rating || c.rating,
-        countries:    c.countries ? c.countries.map(function (x) { return typeof x === 'string' ? x : (x.title || x.name); }) : [],
-        categories:   c.genres ? c.genres.map(function (x) { return typeof x === 'string' ? x : (x.title || x.name); }) : [],
+        countries:    Array.isArray(c.countries) ? c.countries.filter(Boolean).map(function (x) { return typeof x === 'string' ? x : (x.title || x.name); }) : [],
+        categories:   Array.isArray(c.genres) ? c.genres.filter(Boolean).map(function (x) { return typeof x === 'string' ? x : (x.title || x.name); }) : [],
         filmId:       c.id
       };
     }
@@ -2821,22 +2617,6 @@
         seasons: (item.seasons || []).length,
         videos:  (item.videos || []).length
       });
-      // Dump first audio entry verbatim — helps diagnose missing label fields
-      // (e.g. "(AC3)" suffix kinopub UI shows but our parser drops).
-      try {
-        var firstAudios = null;
-        if (item.seasons && item.seasons.length && item.seasons[0].episodes && item.seasons[0].episodes.length) {
-          firstAudios = item.seasons[0].episodes[0].audios;
-        } else if (item.videos && item.videos.length) {
-          firstAudios = item.videos[0].audios;
-        }
-        if (firstAudios && firstAudios.length) {
-          Logger.debug('source', 'sample audio entry [0]', firstAudios[0]);
-          if (firstAudios.length > 1) {
-            Logger.debug('source', 'sample audio entry [1]', firstAudios[1]);
-          }
-        }
-      } catch (e) { Logger.warn('source', 'audio sample dump failed', String(e)); }
       raw = item;
       extractData(item);
       buildFilter();
@@ -2850,7 +2630,7 @@
      * are hidden everywhere).
      */
     function voiceListFromAudios(audiosArrays) {
-      var voiceMap = {};
+      var voiceMap = Object.create(null);
       var order = [];
       (audiosArrays || []).forEach(function (audios) {
         (audios || []).forEach(function (a) {
@@ -2869,17 +2649,21 @@
     function extractData(item) {
       extract = { type: 'movie', seasons: [], movie: null };
 
-      var hasSeasons = item.seasons && item.seasons.length;
-      var hasVideos  = item.videos  && item.videos.length;
-
-      if (hasSeasons) {
+      function records(list) {
+        return Array.isArray(list) ? list.filter(function (entry) {
+          return entry && typeof entry === 'object' && !Array.isArray(entry);
+        }) : [];
+      }
+      var seasons = records(item.seasons);
+      var videos = records(item.videos);
+      if (seasons.length) {
         extract.type = 'serial';
-        extract.seasons = (item.seasons || []).map(function (s, seasonIndex) {
+        extract.seasons = seasons.map(function (s, seasonIndex) {
           var seasonNumber = numberValue(s.number);
           if (seasonNumber === null) seasonNumber = seasonIndex + 1;
           return {
             number:   seasonNumber,
-            episodes: (s.episodes || []).map(function (ep, idx) {
+            episodes: records(s.episodes).map(function (ep, idx) {
               var episodeNumber = numberValue(ep.number);
               if (episodeNumber === null) episodeNumber = idx + 1;
               return {
@@ -2888,37 +2672,30 @@
                 title:     ep.title || '',
                 thumb:     ep.thumbnail == null ? ep.thumb : ep.thumbnail,
                 files:     parseFiles(ep.files),
-                audios:    ep.audios || [],
-                subtitles: ep.subtitles || []
+                audios:    records(ep.audios),
+                subtitles: records(ep.subtitles)
               };
             })
           };
         });
 
-        // Per-season voice count for diagnostics — actual filter list is
-        // computed on demand in buildFilter() based on currently chosen season.
-        var perSeasonVoices = extract.seasons.map(function (s) {
-          return voiceListFromAudios(s.episodes.map(function (ep) { return ep.audios; })).length;
-        });
         Logger.debug('source', 'extracted serial', {
           seasons: extract.seasons.length,
-          totalEpisodes: extract.seasons.reduce(function (n, s) { return n + s.episodes.length; }, 0),
-          voicesPerSeason: perSeasonVoices
+          totalEpisodes: extract.seasons.reduce(function (n, s) { return n + s.episodes.length; }, 0)
         });
-      } else if (hasVideos) {
+      } else if (videos.length) {
         extract.type = 'movie';
-        var v = item.videos[0];
+        var v = videos[0];
         extract.movie = {
           files:     parseFiles(v.files),
-          audios:    v.audios || [],
-          subtitles: v.subtitles || []
+          audios:    records(v.audios),
+          subtitles: records(v.subtitles)
         };
 
         Logger.debug('source', 'extracted movie', {
           files: extract.movie.files.length,
           audios: extract.movie.audios.length,
-          subs: extract.movie.subtitles.length,
-          voices: voiceListFromAudios([v.audios]).length
+          subs: extract.movie.subtitles.length
         });
       } else {
         Logger.warn('source', 'no playable structure in item', { id: item.id, type: item.type });
@@ -2932,11 +2709,12 @@
       // For movies it's based on the single video's audios.
       var voices = [];
       if (extract && extract.type === 'serial') {
-        extract.seasons.forEach(function (s, i) {
-          filterItems.season.push(Lampa.Lang.translate('torrent_serial_season') + ' ' + (s.number || i + 1));
+        extract.seasons.forEach(function (s) {
+          filterItems.season.push(Lampa.Lang.translate('torrent_serial_season') + ' ' + s.number);
         });
-        var seasonIdx = (choice.season >= 0 && choice.season < extract.seasons.length) ? choice.season : 0;
-        var season = extract.seasons[seasonIdx];
+        var seasonIdx = numberValue(choice.season);
+        choice.season = seasonIdx !== null && seasonIdx < extract.seasons.length ? seasonIdx : 0;
+        var season = extract.seasons[choice.season];
         if (season) {
           voices = voiceListFromAudios(season.episodes.map(function (ep) { return ep.audios; }));
         }
@@ -2970,7 +2748,7 @@
         if (choice.voice_key) {
           inx = filterItems.voice_keys.indexOf(choice.voice_key);
         }
-        if (inx === -1 && choice.voice_name) {
+        if (inx === -1 && typeof choice.voice_name === 'string' && choice.voice_name) {
           inx = filterItems.voice.map(function (v) { return v.toLowerCase(); })
                                  .indexOf(choice.voice_name.toLowerCase());
         }
@@ -2986,7 +2764,7 @@
       // the filter sidebar (and re-render episode chips) after an in-player
       // voice switch. Without this, the sidebar shows stale "Озвучка: ..."
       // because choice.voice_key was mutated externally by buildVoiceSwapCallback.
-      refreshHook = window._kpRefreshFilterAndChips = function () {
+      refreshHook = refreshFilterAndChips = function () {
         try { buildFilter(); } catch (e) { Logger.warn('voice', 'refresh buildFilter failed', String(e)); }
         try { append(filtered()); } catch (e) { Logger.warn('voice', 'refresh append failed', String(e)); }
         try { setTimeout(refreshAllKpVoiceChips, 50); } catch (e) {}
@@ -3060,22 +2838,21 @@
     // every Tizen player tested. Falling back to it makes things worse, not better.
     var FALLBACK_CHAIN = ['hls4', 'hls2', 'hls'];
 
-    function nextFallbackUrl(element, triedSet) {
-      // pick best file <= maxQ
-      var maxQ = maxQuality();
-      var avail = (element.kp.files || []).filter(function (f) { return f.quality <= maxQ; });
-      if (!avail.length) avail = element.kp.files || [];
-      if (!avail.length) return null;
-      var best = avail[0]; // already sorted desc
-      for (var i = 0; i < FALLBACK_CHAIN.length; i++) {
-        var fmt = FALLBACK_CHAIN[i];
-        var url = best.urls && best.urls[fmt];
-        if (url && !triedSet[url]) return { url: url, fmt: fmt, q: best.quality };
+    function nextFallbackUrl(element, triedSet, quality) {
+      var files = element.kp.files || [];
+      for (var i = 0; i < files.length; i++) {
+        var file = files[i];
+        if (file.quality !== quality) continue;
+        for (var j = 0; j < FALLBACK_CHAIN.length; j++) {
+          var fmt = FALLBACK_CHAIN[j];
+          var url = mediaUrl(file.urls && file.urls[fmt]);
+          if (url && !triedSet[url]) return { url: url, fmt: fmt, q: quality };
+        }
       }
       return null;
     }
 
-    function toPlayElement(element, actualPlayer, targetQuality) {
+    function toPlayElement(element, actualPlayer, targetQuality, playlistVoice) {
       actualPlayer = detectActualPlayer(actualPlayer);
       var delegated = isAppleDelegatedPlayer(actualPlayer);
       // A label generated for HLS (or URL-only metadata) is not an explicit
@@ -3093,9 +2870,9 @@
       // The MAIN player title gets a richer format (with series name) — that
       // override happens in the onEnter handler below, just before play().
       var displayTitle;
-      if (element.season && element.episode) {
+      if (element.season != null && element.episode != null) {
         var rawEpTitle = element.ep_title || '';
-        var epPad = ('0' + element.episode).slice(-2);
+        var epPad = episodeNumberText(element.episode);
         displayTitle = 's' + element.season + 'e' + epPad +
                        (rawEpTitle ? ' - ' + rawEpTitle : '');
       } else {
@@ -3128,49 +2905,34 @@
       // tvOS receives a complete source and uses its own playback menu.
       var player   = actualPlayer;
       var audios   = element.kp.audios || [];
-      var voiceIdx = -1;
+      var buildingPlaylist = playlistVoice !== undefined;
+      var voiceIdx = voiceIndexFor(audios, buildingPlaylist ? playlistVoice : choice.voice_key);
       var pickedLabel = '';
-      if (choice && choice.voice_key) {
-        for (var ai = 0; ai < audios.length; ai++) {
-          if (voiceKey(audios[ai]) === choice.voice_key) {
-            voiceIdx = ai;
-            break;
-          }
-        }
-      }
-      if (voiceIdx === -1 && audios.length > 0) voiceIdx = 0;
       if (voiceIdx >= 0 && audios[voiceIdx]) {
         pickedLabel = voiceLabel(audios[voiceIdx]) || ('Track ' + (voiceIdx + 1));
       }
-      // Stash voice index on play element so onEnter (which sees this play
-      // before the playlist loop overwrites pendingVoice) can read the
-      // CLICKED item's voice index without depending on pendingVoice.
+      // Each episode has its own audio order. Building a playlist must never
+      // change the pending track or the label for the selected episode.
       if (!delegated) play._voiceIdx = voiceIdx;
-      if (KP_BARE_MODE) {
-        // BARE mode: do NOT set play.voiceovers, play.translate, pendingVoice
-        // or currentVoiceLabel. Lampa receives a vanilla play-element. Voice
-        // selection affects the URL only when a confirmed proxy path is
-        // enabled; native direct/master URLs do not encode a JS voice choice.
-        pendingVoice = null;
-        currentVoiceLabel = '';
-      } else {
-        pendingVoice = (!delegated && voiceIdx >= 0)
-          ? { idx: voiceIdx, label: pickedLabel, key: (choice && choice.voice_key) || '' }
+      var reduceMaster = stream.hls4Master && useManifestProxy(player);
+      if (reduceMaster) {
+        play.url = proxyUrlFor(stream.url, proxyVoiceNumber(audios[voiceIdx], voiceIdx), player);
+        delete play.quality;
+      }
+      var backendTracks = delegated || ((Lampa.Platform.is('apple_tv') || Lampa.Platform.is('apple')) &&
+        ['inner', 'lampa'].indexOf(player) !== -1);
+      if (!buildingPlaylist) {
+        pendingVoice = (!KP_BARE_MODE && !delegated && voiceIdx >= 0)
+          ? { idx: voiceIdx, label: pickedLabel, key: voiceKey(audios[voiceIdx]) }
           : null;
-
-        // Keep the current-voice label fresh for the DOM override of
-        // .player-panel__next-episode-name (see setupNextEpisodeLabelOverride).
-        if (delegated) currentVoiceLabel = '';
-        else if (pickedLabel) currentVoiceLabel = pickedLabel;
-
+        currentVoiceLabel = KP_BARE_MODE || backendTracks ? '' : pickedLabel;
+      }
+      if (!KP_BARE_MODE) {
         // A single fake voiceover suppresses tracks detected by the actual
         // browser backend. A tvOS shell also cannot use its JS onSelect hook.
         // Leave both menus to the playback backend, with the full source.
-        var backendTracks = delegated || ((Lampa.Platform.is('apple_tv') || Lampa.Platform.is('apple')) &&
-          ['inner', 'lampa'].indexOf(player) !== -1);
-        if (backendTracks) currentVoiceLabel = '';
         if (voiceIdx >= 0 && !backendTracks) {
-          if (useManifestProxy(player) && audios.length > 0) {
+          if (reduceMaster && audios.length > 0) {
             // v1.0.31: Multi-entry voiceovers with onSelect callback.
             // Each voice is a different proxy URL (same kinopub master,
             // different voice query param). On click, Lampa runs onSelect
@@ -3190,7 +2952,7 @@
             // user picks a new voice in player UI.
             var vovers = audios.map(function (audio, idx) {
               var label    = voiceLabel(audio) || ('Track ' + (idx + 1));
-              var kpIndex  = (typeof audio.index === 'number' && audio.index > 0) ? audio.index : (idx + 1);
+              var kpIndex  = proxyVoiceNumber(audio, idx);
               var proxyUrl = proxyUrlFor(stream.url, kpIndex, player);
               var akey     = voiceKey(audio);
               return {
@@ -3206,10 +2968,8 @@
               };
             });
             // Second pass: attach onSelect closing over the array reference.
-            // v1.0.66: pass object.movie.id so callback can push voice-sync.
-            var _kpShowId = (object && object.movie && object.movie.id) || null;
             vovers.forEach(function (vo) {
-              vo.onSelect = buildVoiceSwapCallback(vo._label, vo._key, vo.url, element, choice, vovers, _kpShowId);
+              vo.onSelect = buildVoiceSwapCallback(vo._label, vo._key, vo.url, element, choice, vovers, component.saveChoice);
               delete vo._label; delete vo._key;
             });
             play.voiceovers = vovers;
@@ -3241,13 +3001,27 @@
 
       // Lampa calls play.error(work, cb) on fatal MediaError. cb(reserveUrl)
       // makes the player retry with the new URL. We walk the format chain.
-      var tried = {};
+      var tried = Object.create(null);
+      var quality = stream.currentQuality;
       tried[stream.url] = true;
       play.error = function (work, cb) {
-        var nxt = nextFallbackUrl(element, tried);
+        // Lampa may have switched quality since launch. Match its current
+        // URL before trying other formats of the same resolution.
+        if (work && mediaUrl(work.url)) {
+          tried[work.url] = true;
+          if (work.url === stream.url) quality = stream.currentQuality;
+          else {
+            Object.keys(stream.quality).some(function (label) {
+              if (stream.quality[label] !== work.url) return false;
+              quality = parseInt(label, 10);
+              return true;
+            });
+          }
+        }
+        var nxt = nextFallbackUrl(element, tried, quality);
         if (!nxt) {
           Logger.warn('player', 'no fallback URLs left', { tried: Object.keys(tried).length });
-          if (cb) cb(false);
+          // Core 335 opens every callback value as a URL, including false.
           return;
         }
         tried[nxt.url] = true;
@@ -3285,9 +3059,10 @@
           }
           var playlist = [];
           var playlistSrc = []; // parallel array: source item per playlist entry
-          if (item.season) {
+          if (item.season != null) {
+            var playlistVoice = voiceKey((item.kp.audios || [])[play._voiceIdx]) || choice.voice_key || '';
             items.forEach(function (e) {
-              var p = toPlayElement(e, actualPlayer, e === item && options ? options.quality : undefined);
+              var p = toPlayElement(e, actualPlayer, e === item && options ? options.quality : undefined, playlistVoice);
               if (p) { playlist.push(p); playlistSrc.push(e); }
             });
           } else {
@@ -3299,11 +3074,11 @@
           // (built in toPlayElement) so the popup stays consistent.
           //   Main:     "Извне s1e03 - Долгий день уходит в ночь"
           //   Playlist: "s1e03 - Долгий день уходит в ночь"
-          if (item.season && item.episode) {
+          if (item.season != null && item.episode != null) {
             var seriesName = (object.movie &&
               (object.movie.name || object.movie.title || object.movie.original_name || object.movie.original_title)) || '';
             var rawEpTitle = item.ep_title || '';
-            var epPad = ('0' + item.episode).slice(-2);
+            var epPad = episodeNumberText(item.episode);
             play.title = (seriesName ? seriesName + ' ' : '') +
                          's' + item.season + 'e' + epPad +
                          (rawEpTitle ? ' - ' + rawEpTitle : '');
@@ -3311,7 +3086,7 @@
 
           // Remember voice for this episode so the watched-indicator chip
           // can show on next visit. Saved per timeline_hash (set in draw()).
-          if (item.season && pendingVoice && pendingVoice.key && item.timeline_hash) {
+          if (item.season != null && pendingVoice && pendingVoice.key && item.timeline_hash != null) {
             try {
               var watchedMap = Lampa.Storage.cache('kp_episode_voice', 5000, {});
               watchedMap[item.timeline_hash] = pendingVoice.key;
@@ -3349,96 +3124,6 @@
             }
             return;
           }
-          // v1.0.29-diag: always dump manifest (was BARE-only). Need to see HLS2
-          // master content — if it has #EXT-X-MEDIA AUDIO entries we can use
-          // setSelectTrack/hls.audioTrack (Phase B on HLS2) without restart.
-          dumpStreamManifest(play.url);
-
-          if (useManifestProxy(actualPlayer)) {
-            // Proxy is reachable — route the kinopub HLS4 master through it.
-            // Proxy returns a reduced master (1 audio + best video stream-inf)
-            // that Tizen AVPlayer demuxes in 2 tracks, no multi-audio crash.
-            //
-            // v1.0.32: send kinopub `audio.index` (1-based, matches master
-            // NAME prefix "0N.") instead of array position + 1. Array order
-            // may not match master order if kinopub returned audios[] sorted
-            // by user's preferred language.
-            var clickedVoiceIdx = (play && typeof play._voiceIdx === 'number') ? play._voiceIdx : -1;
-            var clickedAudios   = (item && item.kp && item.kp.audios) || [];
-            var clickedAudio    = (clickedVoiceIdx >= 0) ? clickedAudios[clickedVoiceIdx] : null;
-            var voiceOneBased   =
-                  (clickedAudio && typeof clickedAudio.index === 'number' && clickedAudio.index > 0)
-                  ? clickedAudio.index
-                  : (clickedVoiceIdx >= 0 ? (clickedVoiceIdx + 1) : 1);
-            var originalUrl = play.url;
-
-            // v1.0.73 rollback: no quality picker — just route through
-            // proxy with voice index. play.quality is removed so Lampa
-            // shows no picker (kinopub serves the same master for all
-            // qualities anyway). To bring back picker, see memory
-            // note [[project-kp-quality-picker]].
-            var proxyUrl = proxyUrlFor(originalUrl, voiceOneBased, actualPlayer);
-            delete play.quality;
-            play.url = proxyUrl;
-            Logger.info('proxy', 'launching via manifest-proxy', {
-              voice: voiceOneBased,
-              proxyHost: KP_PROXY_URL,
-              originalHost: (function(){ try { return new URL(originalUrl).host; } catch(e){ return '?'; } })()
-            });
-
-            // ── v1.0.38: Wrap EVERY playlist entry, not just the clicked one ──
-            // Lampa next/prev episode navigation in player picks the next
-            // play-element from this playlist[] array as-is. If those still
-            // hold ORIGINAL kinopub URLs, AVPlayer opens the full master with
-            // 12 audio tracks → multi-audio Tizen demuxer crash (the v1.0.28
-            // era bug). This was masked while user only entered episodes via
-            // explicit click, but bites on auto-next and player-panel-next.
-            //
-            // Per-item: pick same voice (by audio.index match if present, else
-            // same array position) and apply proxyUrlFor to its stream URL.
-            try {
-              for (var pi = 0; pi < playlist.length; pi++) {
-                var ple = playlist[pi];
-                if (!ple || ple === play) continue; // clicked already wrapped
-                if (typeof ple.url !== 'string' || ple.url.indexOf(KP_PROXY_URL) === 0) continue;
-                var srcItem  = playlistSrc[pi];
-                var pleAudios = (srcItem && srcItem.kp && srcItem.kp.audios) || [];
-                // Default to first audio (voice 1) for items without matching voice
-                var pleVoiceOneBased = 1;
-                if (clickedAudio) {
-                  // Try to match by voice_key (lang|type|author|codec|index) → most stable.
-                  // Falls back to clickedAudio.index, then to position-based.
-                  var clickedKey = voiceKey(clickedAudio);
-                  for (var ai = 0; ai < pleAudios.length; ai++) {
-                    if (voiceKey(pleAudios[ai]) === clickedKey) {
-                      pleVoiceOneBased = (typeof pleAudios[ai].index === 'number' && pleAudios[ai].index > 0)
-                                         ? pleAudios[ai].index : (ai + 1);
-                      break;
-                    }
-                  }
-                  if (pleVoiceOneBased === 1 && typeof clickedAudio.index === 'number' && clickedAudio.index > 0) {
-                    // No key match — fall back to clicked audio.index (may exist in this episode).
-                    pleVoiceOneBased = clickedAudio.index;
-                  }
-                }
-                // v1.0.73 rollback: drop quality picker for playlist items too.
-                var pleProxyUrl = proxyUrlFor(ple.url, pleVoiceOneBased, actualPlayer);
-                if (pleProxyUrl) {
-                  delete ple.quality;
-                  ple.url = pleProxyUrl;
-                }
-              }
-              Logger.debug('proxy', 'playlist wrapped', { count: playlist.length, voice: voiceOneBased });
-            } catch (ple_err) {
-              Logger.warn('proxy', 'playlist wrap failed', String(ple_err));
-            }
-
-            Lampa.Player.play(play);
-            Lampa.Player.playlist(playlist);
-            if (item.mark) item.mark();
-            return;
-          }
-
           if (KP_BLOB_TEST) {
             // (Legacy diagnostic — see KP_BLOB_TEST flag above.)
             var clickedVoiceIdxBT = (play && typeof play._voiceIdx === 'number') ? play._voiceIdx : -1;
@@ -3462,8 +3147,16 @@
             return;
           }
 
-          Lampa.Player.play(play);
-          Lampa.Player.playlist(playlist);
+          try {
+            Lampa.Player.play(play);
+            Lampa.Player.playlist(playlist);
+          } catch (e) {
+            pendingVoice = null;
+            currentVoiceLabel = '';
+            Logger.warn('player', 'player launch failed');
+            Lampa.Noty.show(Lampa.Lang.translate('kp_player_handoff_error'));
+            return;
+          }
           if (item.mark) item.mark();
         },
         onContextMenu: function (item, html, data, call) {
@@ -3511,7 +3204,7 @@
     this.initialize = function () {
       var self = this;
       source = this.createSource();
-      if (!source) return;
+      if (!source || !source.searchByTitle) return;
 
       filter.onSearch = function (value) {
         Lampa.Activity.replace({ search: value, clarification: true });
@@ -3644,14 +3337,19 @@
         this.extendChoice();
         var q = object.search || object.movie.original_title || object.movie.original_name ||
                 object.movie.title || object.movie.name;
-        Logger.info('component', 'find query=' + q);
+        Logger.info('component', 'find by title');
         source.searchByTitle(object, q);
       }
     };
 
     this.getChoice = function (for_balanser) {
       var data = Lampa.Storage.cache('online_choice_' + (for_balanser || balanser), 3000, {});
-      var save = data[selected_id || object.movie.id] || {};
+      var id = selected_id || object.movie.id;
+      var save = Object.prototype.hasOwnProperty.call(data, id) ? data[id] : null;
+      if (!save || typeof save !== 'object' || Array.isArray(save)) save = {};
+      ['voices_by_season', 'episodes_view'].forEach(function (field) {
+        if (!save[field] || typeof save[field] !== 'object' || Array.isArray(save[field])) save[field] = {};
+      });
       Lampa.Arrays.extend(save, {
         season: 0, voice: 0, voice_name: '', voice_key: '', voice_id: 0,
         voices_by_season: {},
@@ -3667,7 +3365,9 @@
 
     this.saveChoice = function (choice, for_balanser) {
       var data = Lampa.Storage.cache('online_choice_' + (for_balanser || balanser), 3000, {});
-      data[selected_id || object.movie.id] = choice;
+      var id = selected_id || object.movie.id;
+      if (id == null || /^(?:__proto__|constructor|prototype)$/.test(String(id))) return;
+      data[id] = choice;
       Lampa.Storage.set('online_choice_' + (for_balanser || balanser), data);
     };
 
@@ -3676,16 +3376,16 @@
       json.forEach(function (elem) {
         var info = [];
         var year = ((elem.start_date || elem.year || '') + '').slice(0, 4);
-        if (elem.rating && elem.rating !== 'null') info.push(Lampa.Template.get('online_prestige_rate', { rate: elem.rating }, true));
-        if (year) info.push(year);
-        if (elem.countries && elem.countries.length) info.push(elem.countries.join(', '));
-        if (elem.categories && elem.categories.length) info.push(elem.categories.slice(0, 4).join(', '));
+        if (elem.rating && elem.rating !== 'null') info.push(Lampa.Template.get('online_prestige_rate', { rate: htmlText(elem.rating) }, true));
+        if (year) info.push(htmlText(year));
+        if (elem.countries && elem.countries.length) info.push(htmlText(elem.countries.join(', ')));
+        if (elem.categories && elem.categories.length) info.push(htmlText(elem.categories.slice(0, 4).join(', ')));
         var name = elem.title || elem.ru_title || elem.en_title;
         var orig = elem.orig_title || elem.en_title || '';
-        elem.title = name + (orig && orig !== name ? ' / ' + orig : '');
-        elem.time  = '';
-        elem.info  = info.join('<span class="online-prestige-split">●</span>');
-        var item = Lampa.Template.get('online_prestige_folder', elem);
+        var item = Lampa.Template.get('online_prestige_folder', {
+          title: htmlText(name + (orig && orig !== name ? ' / ' + orig : '')),
+          time: '', info: info.join('<span class="online-prestige-split">●</span>')
+        });
         item.on('hover:enter', function () {
           self.activity.loader(true);
           self.reset();
@@ -3766,13 +3466,13 @@
         v = v.replace(/^\d{1,2}\s*-\s*/, ''); // strip "03 - " prefix
         select.push(v);
       }
-      filter.chosen('filter', select);
+      filter.chosen('filter', select.map(htmlText));
       filter.chosen('sort', [balanser]);
       // v1.0.42: bypass Lampa's 25-char shortText truncation by writing the
       // full chosen text directly into the inner div of the filter button.
       try {
         var full = select.join(' | ');
-        filter.render().find('.filter--filter > div').html(full || '').toggleClass('hide', !full);
+        filter.render().find('.filter--filter > div').text(full || '').toggleClass('hide', !full);
       } catch (e) {}
     };
 
@@ -3795,7 +3495,7 @@
         seasonJobs.push(function () { finished = true; clearTimeout(timer); });
         var url = 'tv/' + tmdbId + '/season/' + season +
                   '?api_key=' + Lampa.TMDB.key() +
-                  '&language=' + lang;
+                  '&language=' + encodeURIComponent(lang);
         var baseurl = Lampa.TMDB.api(url);
         network.timeout(10000);
         network['native'](baseurl, function (data) {
@@ -3813,8 +3513,13 @@
       scroll.append(item);
     };
 
+    function timelineName() {
+      var movie = object.movie;
+      return movie.original_title || movie.original_name || movie.title || movie.name || String(movie.id);
+    }
+
     this.watched = function (set) {
-      var file_id = Lampa.Utils.hash(object.movie.number_of_seasons ? object.movie.original_name : object.movie.original_title);
+      var file_id = Lampa.Utils.hash(object.movie.number_of_seasons && object.movie.original_name || timelineName());
       var watched = Lampa.Storage.cache('online_watched_last', 5000, {});
       if (set) {
         if (!watched[file_id]) watched[file_id] = {};
@@ -3831,10 +3536,9 @@
       if (closed) return;
       var generation = ++renderGeneration;
       var rows = [];
-      var episodes = [];
       function current() { return !closed && generation === renderGeneration; }
         var viewed = Lampa.Storage.cache('online_view', 5000, []);
-        var serial = object.movie.name ? true : false;
+        var serial = items[0].season != null;
         var choice = self.getChoice();
         var fully  = window.innerWidth > 480;
         var scroll_to_element = false;
@@ -3845,46 +3549,33 @@
         var pctByIdx  = [];
 
         items.forEach(function (element, index) {
-          var episode = serial && episodes.length && !params.similars
-            ? findEpisode(episodes, element.season, element.episode)
-            : false;
-          var episode_num  = element.episode || index + 1;
+          var episode_num  = element.episode == null ? index + 1 : element.episode;
           var episode_last = choice.episodes_view[element.season];
           Lampa.Arrays.extend(element, {
             info:    element.info || '',
             quality: element.quality || '',
-            time:    Lampa.Utils.secondsToTime(((episode ? episode.runtime : object.movie.runtime) || 0) * 60, true)
+            time:    Lampa.Utils.secondsToTime((object.movie.runtime || 0) * 60, true)
           });
 
-          var hash_timeline = Lampa.Utils.hash(element.season
-            ? [element.season, element.episode, object.movie.original_title].join('')
-            : object.movie.original_title);
-          var hash_behold = Lampa.Utils.hash(element.season
-            ? [element.season, element.episode, object.movie.original_title, element.voice_name].join('')
-            : object.movie.original_title + element.voice_name);
+          var name = timelineName();
+          var hash_timeline = Lampa.Utils.hash(element.season != null
+            ? [element.season, element.episode, name].join('')
+            : name);
+          var hash_behold = Lampa.Utils.hash(element.season != null
+            ? [element.season, element.episode, name, element.voice_name].join('')
+            : name + element.voice_name);
 
           var info = [];
           element.timeline = Lampa.Timeline.view(hash_timeline);
           // Expose hash so onEnter can save remembered voice keyed by episode
           element.timeline_hash = hash_timeline;
 
-          if (episode) {
-            element.title = episode.name;
-            if (episode.vote_average) info.push(Lampa.Template.get('online_prestige_rate', {
-              rate: parseFloat(episode.vote_average + '').toFixed(1)
-            }, true));
-            // v1.0.48: wrap date in .kp-date so CSS can hold a stable column
-            // width across episodes — chips block always starts at the same
-            // x-offset regardless of how long any individual date renders.
-            if (episode.air_date && fully) {
-              info.push('<span class="kp-date">' + formatAirDate(episode.air_date) + '</span>');
-            }
-          } else if (object.movie.release_date && fully) {
-            info.push('<span class="kp-date">' + formatAirDate(object.movie.release_date) + '</span>');
+          if (!serial && object.movie.release_date && fully) {
+            info.push('<span class="kp-date">' + htmlText(formatAirDate(object.movie.release_date)) + '</span>');
           }
-          if (!serial && object.movie.tagline) info.push(object.movie.tagline);
-          if (element.info) info.push(element.info);
-          if (info.length) element.info = info.map(function (i) { return '<span>' + i + '</span>'; }).join('<span class="online-prestige-split">●</span>');
+          if (!serial && object.movie.tagline) info.push(htmlText(object.movie.tagline));
+          if (element.info) info.push(htmlText(element.info));
+          var infoHtml = info.map(function (i) { return '<span>' + i + '</span>'; }).join('<span class="online-prestige-split">●</span>');
 
           // Build voice chips with full progress + watched-voice context.
           // Two indicator states (mutually exclusive):
@@ -3900,7 +3591,10 @@
             hasProgress
           );
 
-          var html  = Lampa.Template.get('online_prestige_full', element);
+          var html = Lampa.Template.get('online_prestige_full', {
+            title: htmlText(element.title), time: htmlText(element.time),
+            quality: htmlText(element.quality), info: infoHtml, voices: element.voices
+          });
           var loader = html.find('.online-prestige__loader');
           var image  = html.find('.online-prestige__img');
 
@@ -3932,11 +3626,11 @@
                 image.toggleClass('online-prestige__img--loaded', ok);
                 loader.remove();
                 if (!ok && serial) image.append('<div class="online-prestige__episode-number">' +
-                  ('0' + episode_num).slice(-2) + '</div>');
+                  htmlText(episodeNumberText(episode_num)) + '</div>');
               }, current);
               imageJobs.push(cancelImage);
             }
-            updateImage(episode);
+            updateImage(null);
             rows.push({ element: element, html: html, updateImage: updateImage });
           }
 
@@ -4082,8 +3776,8 @@
           if (metadata.runtime) row.html.find('.online-prestige__time').text(Lampa.Utils.secondsToTime(metadata.runtime * 60, true));
           var info = [];
           if (metadata.vote_average) info.push(Lampa.Template.get('online_prestige_rate', {rate: Number(metadata.vote_average).toFixed(1)}, true));
-          if (metadata.air_date && fully) info.push('<span class="kp-date">' + formatAirDate(metadata.air_date) + '</span>');
-          if (row.element.info) info.push(row.element.info);
+          if (metadata.air_date && fully) info.push('<span class="kp-date">' + htmlText(formatAirDate(metadata.air_date)) + '</span>');
+          if (row.element.info) info.push(htmlText(row.element.info));
           row.html.find('.online-prestige__info').html(info.join('<span class="online-prestige-split">●</span>'));
           row.updateImage(metadata);
         });
@@ -4103,7 +3797,8 @@
           menu.push({ title: Lampa.Lang.translate('torrent_parser_label_title'),        mark: true });
           menu.push({ title: Lampa.Lang.translate('torrent_parser_label_cancel_title'), unmark: true });
           menu.push({ title: Lampa.Lang.translate('time_reset'),                         timeclear: true });
-          if (extra) menu.push({ title: Lampa.Lang.translate('copy_link'), copylink: true });
+          var qualities = extra && extra.quality ? Object.keys(extra.quality) : [];
+          if (qualities.length || (extra && extra.file)) menu.push({ title: Lampa.Lang.translate('copy_link'), copylink: true });
           menu.push({ title: Lampa.Lang.translate('more'), separator: true });
           menu.push({ title: Lampa.Lang.translate('online_clear_all_marks'),     clearallmark: true });
           menu.push({ title: Lampa.Lang.translate('online_clear_all_timecodes'), timeclearall: true });
@@ -4135,18 +3830,21 @@
                   items: formats,
                   onBack: function () { Lampa.Controller.toggle(enabled); },
                   onSelect: function (b) {
-                    formatOverride = b.fmt || null;
-                    Logger.info('format', 'override set', { fmt: formatOverride });
                     Lampa.Controller.toggle(enabled);
-                    params.html.trigger('hover:enter');
+                    var previous = formatOverride;
+                    try {
+                      formatOverride = b.fmt || null;
+                      params.html.trigger('hover:enter');
+                    } finally {
+                      formatOverride = previous;
+                    }
                   }
                 });
                 return;
               }
               if (a.copylink) {
-                if (extra && extra.quality) {
-                  var qual = [];
-                  for (var k in extra.quality) qual.push({ title: k, file: extra.quality[k] });
+                if (qualities.length) {
+                  var qual = qualities.map(function (k) { return { title: k, file: extra.quality[k] }; });
                   Lampa.Select.show({
                     title: Lampa.Lang.translate('settings_server_links'),
                     items: qual,
@@ -4225,8 +3923,6 @@
       files.destroy();
       scroll.destroy();
       if (source && source.destroy) source.destroy();
-      // ensure no orphaned auth modal stays alive after activity closes
-      if (auth_state.modalOpen) closeAuthModal('component_destroy');
     };
   }
 
@@ -4421,11 +4117,11 @@
     //   v4: → 'auto'  (smart pick by player type: tizen → hls4, else → hls2)
     //   v5: → 'auto'  (auto now resolves to hls2 universally — see v1.0.28
     //         diagnosis. HLS4 multi-track demux overloads Tizen AVPlayer at 4K.)
-    if (Lampa.Platform.is('tizen') && Lampa.Storage.get('kp_format_migrated_v4', '') !== '1') {
+    if (Lampa.Platform.is('tizen') && String(Lampa.Storage.get('kp_format_migrated_v4', '')) !== '1') {
       if (!Lampa.Storage.get(KEY_FORMAT, '')) Lampa.Storage.set(KEY_FORMAT, 'auto');
       Lampa.Storage.set('kp_format_migrated_v4', '1');
     }
-    if (Lampa.Platform.is('tizen') && Lampa.Storage.get('kp_format_migrated_v5', '') !== '1') {
+    if (Lampa.Platform.is('tizen') && String(Lampa.Storage.get('kp_format_migrated_v5', '')) !== '1') {
       // Force-reset anyone explicitly on 'hls4' (or stuck on 'auto' which
       // previously meant hls4 on Tizen) back to 'auto'. The previous explicit
       // hls4 choice was based on plugin guidance that turned out to be wrong.
@@ -4481,7 +4177,8 @@
         },
         "default": 'auto'
       },
-      field: { name: Lampa.Lang.translate('kp_set_format'), description: Lampa.Lang.translate('kp_set_format_descr') }
+      field: { name: Lampa.Lang.translate('kp_set_format'), description: Lampa.Lang.translate('kp_set_format_descr') },
+      onChange: function () { if (!kpProxyAvailable) checkProxyAvailability(); }
     });
 
     Lampa.SettingsApi.addParam({
@@ -4501,6 +4198,7 @@
       param: { name: 'kp_action_logout', type: 'trigger', "default": false },
       field: { name: Lampa.Lang.translate('kp_set_logout'), description: Lampa.Lang.translate('kp_set_logout_descr') },
       onChange: function () {
+        closeAuthModal('logout');
         KP.clearTokens();
         Logger.info('settings', 'tokens cleared by user');
         Lampa.Noty.show(Lampa.Lang.translate('kp_logged_out'));
@@ -4522,7 +4220,7 @@
         Lampa.Noty.show(Lampa.Lang.translate('kp_region_running'));
         setupRegion(true, function (ok, name) {
           Lampa.Noty.show(ok
-            ? Lampa.Lang.translate('kp_region_done') + ': ' + name
+            ? Lampa.Lang.translate('kp_region_done') + ': ' + htmlText(name)
             : Lampa.Lang.translate('kp_region_fail'));
         });
       }
@@ -4687,9 +4385,9 @@
         ua: 'URL лог-серверу'
       },
       kp_set_log_url_descr: {
-        ru: 'Адрес сервера для удалённого приёма логов плагина (например http://192.168.1.10:8088). Оставьте пустым чтобы выключить.',
-        en: 'Address of remote log server (e.g. http://192.168.1.10:8088). Empty to disable.',
-        ua: 'Адреса сервера для віддаленого приймання логів (наприклад http://192.168.1.10:8088). Порожнє - вимкнути.'
+        ru: 'Укажи доверенный HTTPS-сервер или локальный IP по HTTP. Пустое поле отключает отправку.',
+        en: 'Use a trusted HTTPS server or a local IP over HTTP. Leave blank to disable.',
+        ua: 'Вкажіть довірений HTTPS-сервер або локальну IP-адресу через HTTP. Порожнє поле вимикає надсилання.'
       },
       kp_set_max_quality: {
         ru: 'Макс. качество',
@@ -4707,9 +4405,9 @@
         ua: 'Формат потоку'
       },
       kp_set_format_descr: {
-        ru: 'Авто = подбирать формат под текущий плеер: HLS4 для нативного Tizen-плеера (4K + полная поддержка озвучек), HLS2 для встроенного плеера Lampa (стабильно, без зависаний на fMP4). HLS4/HLS2/HLS — принудительно.',
-        en: 'Auto = pick format by current player: HLS4 for Tizen native player (4K + full audio tracks), HLS2 for Lampa built-in (stable, no fMP4 hangs). HLS4/HLS2/HLS = forced.',
-        ua: 'Авто = підбирати формат під плеєр: HLS4 для Tizen, HLS2 для вбудованого Lampa.'
+        ru: 'Авто выбирает HLS4 для Online, Universal и Pro на Apple TV. На Tizen адрес HLS4 передаётся kinopub.fastcdn.pics для выбора озвучки. Выбери HLS2 для прямого подключения.',
+        en: 'Auto uses HLS4 on tvOS Online, Universal and Pro. Tizen sends the HLS4 URL to kinopub.fastcdn.pics for audio selection. Choose HLS2 for a direct connection.',
+        ua: 'Авто обирає HLS4 для Online, Universal та Pro на Apple TV. Tizen передає адресу HLS4 до kinopub.fastcdn.pics для вибору озвучення. Оберіть HLS2 для прямого підключення.'
       },
       kp_set_format_auto: {
         ru: 'Авто (по плееру)',
@@ -4722,9 +4420,14 @@
         ua: 'CORS-проксі'
       },
       kp_set_proxy_descr: {
-        ru: 'Опционально. Если api kinopub режут CORS - укажите http(s)-прокси, на который добавится URL запроса. Оставьте пустым на Tizen.',
-        en: 'Optional. Address of CORS proxy if needed. Leave empty on Tizen.',
-        ua: 'Не обовязково. Адреса CORS-проксі якщо потрібно.'
+        ru: 'Оставь пустым для прямого подключения. Прокси получает токены KinoPub. Используй только доверенный HTTPS-сервер.',
+        en: 'Leave blank for direct access. This proxy receives KinoPub tokens. Use only a trusted HTTPS server.',
+        ua: 'Залиште порожнім для прямого підключення. Проксі отримує токени KinoPub. Використовуйте лише довірений HTTPS-сервер.'
+      },
+      kp_invalid_proxy: {
+        ru: 'Проверь CORS-прокси в настройках KinoPub. Нужен адрес HTTPS без логина и параметров или пустое поле.',
+        en: 'Check the KinoPub CORS proxy. Enter an HTTPS URL without credentials or query, or leave blank.',
+        ua: 'Перевірте CORS-проксі KinoPub. Вкажіть HTTPS-адресу без логіна й параметрів або залиште поле порожнім.'
       },
       kp_set_subs: {
         ru: 'Внешние субтитры',
@@ -4814,12 +4517,6 @@
     // Watch opens the same KinoPub activity as the source entry on every platform.
     Lampa.Listener.follow('full', function (e) {
       if (e.type !== 'complite') return;
-      // v1.0.66: pre-fetch voice-sync snapshot from VPS so Storage is
-      // populated BEFORE user clicks the kinopub button.
-      try {
-        var mid = e.data && e.data.movie && e.data.movie.id;
-        if (mid) kpVoiceSyncOnFull(mid);
-      } catch (vse) {}
       try {
         mountKinoPubCard(e);
       } catch (err) {
@@ -4829,17 +4526,6 @@
 
     // Background token health check
     if (KP.hasToken()) {
-      var bg = new Lampa.Reguest();
-      KP.profile(bg, function (j) {
-        Logger.info('auth', 'profile ok', j && j.user && { name: j.user.username, subscribed: j.user.subscription });
-        // v1.0.66: capture user identity for voice-sync namespace
-        if (j && j.user && j.user.username) {
-          kpUserId = String(j.user.username).toLowerCase().replace(/[^a-z0-9_.\-]/g, '');
-          Logger.info('voicesync', 'user namespace ready', { userId: kpUserId });
-        }
-      }, function () {
-        Logger.warn('auth', 'profile check failed');
-      });
       // Refresh device identity on every startup — kinoapi.com docs recommend
       // this so kinopub UI keeps device record up-to-date with current OS/build.
       notifyDeviceIdentity(new Lampa.Reguest());
@@ -4847,56 +4533,26 @@
       Logger.info('auth', 'no token at startup');
     }
 
-    if (Lampa.Manifest.app_digital >= 177) {
+    if (Lampa.Manifest.app_digital >= 177 && typeof Lampa.Storage.sync === 'function') {
       Lampa.Storage.sync('online_choice_' + BALANSER, 'object_object');
     }
 
-    // Subscribe to GLOBAL Lampa.Listener channels (only app/activity/controller
-    // actually fire here — `player` and `video` channels DON'T exist globally).
-    var DENY_TYPES = { timeupdate: 1, progress: 1, time: 1, tick: 1 };
-    function logEvt(channel, e) {
-      if (!e || !e.type) return;
-      if (DENY_TYPES[e.type]) return;
-      var data = {};
-      if (e.url)               data.url      = String(e.url).slice(0, 200);
-      if (e.code != null)      data.code     = e.code;
-      if (e.message)           data.message  = String(e.message).slice(0, 400);
-      if (e.error)             data.error    = String(e.error).slice(0, 400);
-      if (e.fatal != null)     data.fatal    = e.fatal;
-      if (e.time != null)      data.time     = e.time;
-      if (e.duration != null)  data.duration = e.duration;
-      if (e.status != null)    data.status   = e.status;
-      if (e.down)              data.down     = e.down;
-      if (e.networkState != null) data.networkState = e.networkState;
-      if (e.readyState != null)   data.readyState   = e.readyState;
-      Logger.info('lampa-evt', channel + '/' + e.type, Object.keys(data).length ? data : undefined);
-    }
-    ['app', 'activity', 'controller'].forEach(function (ch) {
-      try {
-        Lampa.Listener.follow(ch, function (e) { logEvt(ch, e); });
-      } catch (err) {
-        Logger.warn('lampa-evt', 'cannot follow ' + ch, String(err));
-      }
-    });
-
-    // Lampa keeps player events on LOCAL listeners on its modules, NOT global.
-    // Player.listener: create / start / ready / destroy / external
-    // PlayerVideo.listener: error / canplay / loadeddata / ended / tracks / levels / subs / translate
-    //   error payload: { error: <string>, fatal: <bool> }  ← what we need
+    // Use player events for track selection and local UI updates only.
     try {
       if (Lampa.Player && Lampa.Player.listener) {
-        ['create', 'start', 'ready', 'destroy', 'external'].forEach(function (evt) {
-          Lampa.Player.listener.follow(evt, function (e) { logEvt('Player', { type: evt }); });
-        });
         if (!KP_BARE_MODE) {
           // DOM injection for next-episode-name override
           Lampa.Player.listener.follow('start',   function () { setupNextEpisodeLabelOverride(); });
-          Lampa.Player.listener.follow('destroy', function () { cleanupNextEpisodeLabelOverride(); });
+          Lampa.Player.listener.follow('destroy', function () {
+            cleanupNextEpisodeLabelOverride();
+            currentVoiceLabel = '';
+            pendingVoice = null;
+          });
         }
         // After the player closes, repaint chips on visible cards so episodes
         // that just gained timeline progress flip from green to faded immediately.
         // v1.0.33: also refresh the filter sidebar so the "Озвучка: ..." label
-        // reflects the voice picked in-player. window._kpRefreshFilterAndChips
+        // reflects the voice picked in-player. refreshFilterAndChips
         // is exposed by the source's buildFilter() and rebuilds both filter
         // and chips together. Falls back to chips-only refresh if not present.
         Lampa.Player.listener.follow('destroy', function () {
@@ -4905,10 +4561,12 @@
           // buildFilter+append cycle visibly flashes the season grid for no
           // reason — chip-only refresh covers the watched-progress case.
           var doFullRebuild = voiceChangedInPlayer;
+          var refresh = refreshFilterAndChips;
           voiceChangedInPlayer = false;
           setTimeout(function () {
-            if (doFullRebuild && typeof window._kpRefreshFilterAndChips === 'function') {
-              try { window._kpRefreshFilterAndChips(); }
+            if (refresh !== refreshFilterAndChips) return;
+            if (doFullRebuild && refresh) {
+              try { refresh(); }
               catch (e) { Logger.warn('voice', 'refresh hook failed', String(e)); refreshAllKpVoiceChips(); }
             } else {
               refreshAllKpVoiceChips();
@@ -4922,37 +4580,7 @@
       Logger.warn('player-evt', 'Player.listener failed', String(err));
     }
     try {
-      if (Lampa.PlayerVideo && Lampa.PlayerVideo.listener) {
-        // every event we care about — error first because that's the diagnosis goal
-        ['error', 'canplay', 'loadeddata', 'ended', 'tracks', 'levels', 'subs', 'translate', 'play', 'pause', 'rewind']
-          .forEach(function (evt) {
-            Lampa.PlayerVideo.listener.follow(evt, function (e) {
-              logEvt('PlayerVideo', { type: evt,
-                error:   e && e.error,
-                fatal:   e && e.fatal,
-                tracks:  e && e.tracks && e.tracks.length,
-                levels:  e && e.levels && e.levels.length,
-                subs:    e && e.subs && e.subs.length
-              });
-            });
-          });
-
-        // v1.0.29-diag: always log AVPlayer track info on canplay.
-        // Need to compare HLS2 vs HLS4 enumerated tracks to know whether
-        // setSelectTrack can switch among kinopub's 12 audio renditions.
-        var avplayDumped = false;
-        Lampa.PlayerVideo.listener.follow('canplay', function () {
-          if (avplayDumped) return;
-          avplayDumped = true;
-          dumpAvplayTracks('canplay');
-        });
-        Lampa.PlayerVideo.listener.follow('tracks', function () {
-          if (avplayDumped) return;
-          avplayDumped = true;
-          dumpAvplayTracks('tracks-event');
-        });
-        Lampa.Player.listener.follow('destroy', function () { avplayDumped = false; });
-
+      if (Lampa.PlayerVideo && Lampa.PlayerVideo.listener && Lampa.Player && Lampa.Player.listener) {
         if (!KP_BARE_MODE) {
           // Voice track switching — fired when audio backend has read tracks
           // and the stream is ready. We try canplay first, then fall back to
@@ -4981,40 +4609,14 @@
       Logger.warn('player-evt', 'PlayerVideo.listener failed', String(err));
     }
 
-    // Direct delegate on any <video> element that gets created by Lampa.
-    // Captures HTMLMediaElement errors which often don't reach console.
-    try {
-      $(document).on('error', 'video', function (e) {
-        var v = e && e.target;
-        var err = v && v.error;
-        Logger.error('video-elem', 'native error', {
-          code: err && err.code,
-          message: err && err.message,
-          src: v && (v.currentSrc || v.src || '').slice(0, 200),
-          networkState: v && v.networkState,
-          readyState: v && v.readyState
-        });
-      });
-      $(document).on('stalled waiting abort', 'video', function (e) {
-        var v = e && e.target;
-        Logger.warn('video-elem', e.type, {
-          src: v && (v.currentSrc || v.src || '').slice(0, 200),
-          networkState: v && v.networkState,
-          readyState: v && v.readyState
-        });
-      });
-    } catch (err) {
-      Logger.warn('video-elem', 'delegate error handler failed', String(err));
-    }
-
     // v1.0.36: monkey-patch Lampa.PlayerVideo.url to skip Lampa's bundled
     // hls.js parser fork on our proxy URLs. Bundled hls.js chokes on fMP4
     // (HEVC) variants and races with AVPlayer fetch, causing intermittent
     // Tizen app crash on HEVC 4K initial play. See setupKpPlayerPatch().
-    setupKpPlayerPatch();
-
-    // Probe availability only; compatible Tizen launches may use the reducer.
-    checkProxyAvailability();
+    if (Lampa.Platform.is('tizen')) {
+      setupKpPlayerPatch();
+      checkProxyAvailability();
+    }
 
     Logger.info('boot', 'kp.js initialized');
   }
